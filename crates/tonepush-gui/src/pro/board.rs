@@ -181,8 +181,11 @@ impl Panel {
         tier: Tier,
         live: bool,
     ) -> Option<f32> {
+        self.chain_stops.clear();
         if let Some(chain) = routing::Chain::of(snapshot) {
-            return self.draw_route(ui, snapshot, &chain, tier, live);
+            let notch = self.draw_route(ui, snapshot, &chain, tier, live);
+            self.order_chain_stops(&chain_walk(Some(&chain), snapshot));
+            return notch;
         }
         let rect = ui.max_rect();
         theme::paint::dots(ui.painter(), rect, theme::dot());
@@ -287,6 +290,15 @@ impl Panel {
                             "The output: the preset's level and tempo"
                         });
                     let selected = live && self.selected_group == group;
+                    crate::a11y::option(
+                        &response,
+                        if input { "Input" } else { "Output" },
+                        selected,
+                    );
+                    crate::a11y::focus_ring(ui, &response);
+                    if live {
+                        self.remember_chain_stop(group, response.id);
+                    }
                     if selected {
                         notch = Some(centre.x);
                     }
@@ -295,7 +307,7 @@ impl Panel {
                         pick = Some(group.to_owned());
                     }
                 }
-                for (tile, place) in tiles.iter().zip(&laid.tiles) {
+                for (index, (tile, place)) in tiles.iter().zip(&laid.tiles).enumerate() {
                     let response =
                         ui.interact(*place, ui.scope_id().with(("pro-tile", &tile.group)), sense);
                     let selected = live && self.selected_group == tile.group;
@@ -329,6 +341,11 @@ impl Panel {
                         (false, true) => format!("{}: {}", tile.name, tile.caption),
                         (false, false) => format!("{}: {}, off", tile.name, tile.caption),
                     };
+                    crate::a11y::option(&response, format!("{}, {hover}", index + 1), selected);
+                    crate::a11y::focus_ring(ui, &response);
+                    if live {
+                        self.remember_chain_stop(&tile.group, response.id);
+                    }
                     if response.on_hover_text(hover).clicked() {
                         pick = Some(tile.group.clone());
                     }
@@ -355,8 +372,184 @@ impl Panel {
             self.selected_group = group;
             self.search.clear();
         }
+        let groups: Vec<String> = tiles.iter().map(|tile| tile.group.clone()).collect();
+        self.order_chain_stops(&chain_walk_groups(&groups));
         notch.map(|x| x - scrolled)
     }
+
+    pub(super) fn remember_chain_stop(&mut self, key: impl Into<String>, id: egui::Id) {
+        let key = key.into();
+        if !self.chain_stops.iter().any(|(known, _)| known == &key) {
+            self.chain_stops.push((key, id));
+        }
+    }
+
+    fn order_chain_stops(&mut self, keys: &[String]) {
+        let mut ids = std::collections::HashMap::new();
+        for (key, id) in self.chain_stops.drain(..) {
+            ids.entry(key).or_insert(id);
+        }
+        for key in keys {
+            if let Some(id) = ids.remove(key) {
+                self.chain_stops.push((key.clone(), id));
+            }
+        }
+    }
+
+    /// Keys while a PRO chain stop has the keyboard.
+    pub(crate) fn chain_keys(&mut self, ctx: &egui::Context) {
+        if ctx.any_popup_open() {
+            return;
+        }
+        let hear = ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                egui::Key::H,
+            ))
+        });
+        if hear {
+            self.announce = Some(self.chain_summary());
+        }
+        let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+            return;
+        };
+        let Some(at) = self.chain_stops.iter().position(|(_, id)| *id == focused) else {
+            return;
+        };
+        let group = self.chain_stops[at].0.clone();
+        let step = ctx.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                1
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                -1
+            } else {
+                0
+            }
+        });
+        if step != 0 {
+            let next = (at as i32 + step).clamp(0, self.chain_stops.len() as i32 - 1) as usize;
+            let (next_group, id) = self.chain_stops[next].clone();
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            self.choose_chain_stop(next_group);
+            return;
+        }
+        let lane_step = ctx.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                1
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                -1
+            } else {
+                0
+            }
+        });
+        if lane_step != 0 {
+            if let Some(next_group) = self.lane_neighbour(&group, lane_step) {
+                if let Some((_, id)) = self
+                    .chain_stops
+                    .iter()
+                    .find(|(found, _)| found == &next_group)
+                {
+                    let id = *id;
+                    ctx.memory_mut(|memory| memory.request_focus(id));
+                }
+                self.choose_chain_stop(next_group);
+            }
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            if let Some(said) = self.toggle_block(&group) {
+                self.announce = Some(said);
+            }
+        }
+    }
+
+    fn choose_chain_stop(&mut self, group: String) {
+        if group != self.selected_group {
+            self.typing = None;
+        }
+        self.selected_group = group;
+        self.search.clear();
+        self.picking = None;
+    }
+
+    fn lane_neighbour(&self, group: &str, direction: i32) -> Option<String> {
+        let snapshot = self.snapshot.as_ref()?;
+        let chain = routing::Chain::of(snapshot)?;
+        let position = chain.position_of(group)?;
+        let bank = chain.router().bank(position);
+        if bank.len() <= 1 {
+            return None;
+        }
+        let mut at = position as i32 + direction;
+        while at >= bank.start as i32 && at < bank.end as i32 {
+            if let Some(block) = chain.held(at as usize) {
+                return Some(block.group.clone());
+            }
+            at += direction;
+        }
+        None
+    }
+
+    fn chain_summary(&self) -> String {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return "No chain loaded".into();
+        };
+        let mut parts = vec!["Input".to_owned()];
+        match routing::Chain::of(snapshot) {
+            Some(chain) => {
+                for group in chain.groups() {
+                    parts.push(pro_stop_name(snapshot, &chain, &group));
+                }
+            }
+            None => {
+                for (index, tile) in chain_tiles(snapshot).iter().enumerate() {
+                    let mut spoken = format!("{}, {}", index + 1, tile.name);
+                    if !tile.caption.is_empty() {
+                        spoken.push_str(&format!(", {}", tile.caption));
+                    }
+                    spoken.push_str(if tile.on { ", on" } else { ", off" });
+                    parts.push(spoken);
+                }
+            }
+        }
+        parts.push("Output".to_owned());
+        parts.join(". ")
+    }
+}
+
+/// Input, each block the signal meets, then output.
+fn chain_walk(chain: Option<&routing::Chain>, snapshot: &Snapshot) -> Vec<String> {
+    let groups = match chain {
+        Some(chain) => chain.groups(),
+        None => chain_tiles(snapshot)
+            .into_iter()
+            .map(|tile| tile.group)
+            .collect(),
+    };
+    chain_walk_groups(&groups)
+}
+
+fn chain_walk_groups(groups: &[String]) -> Vec<String> {
+    let mut keys = vec![INPUT_GROUP.to_owned()];
+    keys.extend(groups.iter().cloned());
+    keys.push("output".to_owned());
+    keys
+}
+
+fn pro_stop_name(snapshot: &Snapshot, chain: &routing::Chain, group: &str) -> String {
+    let name = tile_name(group);
+    let caption =
+        block_model_name(snapshot, group).unwrap_or_else(|| tile_caption(group).to_owned());
+    let on = block_enabled(snapshot, group);
+    let mut spoken = match chain.position_of(group) {
+        Some(position) => format!("{}, {name}", position + 1),
+        None => name,
+    };
+    if !caption.is_empty() {
+        spoken.push_str(&format!(", {caption}"));
+    }
+    spoken.push_str(if on { ", on" } else { ", off" });
+    spoken
 }
 
 #[cfg(test)]
@@ -427,5 +620,33 @@ mod tests {
             board_height(&snapshot_2x(&DemoChain::ThreeWay), Tier::M),
             row + 2.0 * g.lane_pitch()
         );
+    }
+
+    /// Left and Right walk the PRO chain from the input, through each block
+    /// the signal meets, to the output.
+    #[test]
+    fn a_pro_chain_is_walked_from_the_input_to_the_output() {
+        use super::super::demo::{snapshot_2x, DemoChain};
+        let mut panel = Panel::new(egui::Context::default());
+        panel.show_demo();
+        let linear = panel.snapshot.as_ref().expect("demo snapshot");
+        let walked = chain_walk(None, linear);
+        assert_eq!(walked.first().map(String::as_str), Some(INPUT_GROUP));
+        assert_eq!(walked.last().map(String::as_str), Some("output"));
+        assert_eq!(
+            &walked[1..walked.len() - 1],
+            chain_tiles(linear)
+                .iter()
+                .map(|tile| tile.group.as_str())
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+
+        let routed = snapshot_2x(&DemoChain::ThreeWay);
+        let chain = routing::Chain::of(&routed).expect("2.x chain");
+        let walked = chain_walk(Some(&chain), &routed);
+        assert_eq!(walked.first().map(String::as_str), Some(INPUT_GROUP));
+        assert_eq!(walked.last().map(String::as_str), Some("output"));
+        assert_eq!(&walked[1..walked.len() - 1], chain.groups().as_slice());
     }
 }

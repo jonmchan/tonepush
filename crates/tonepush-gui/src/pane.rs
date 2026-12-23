@@ -614,6 +614,8 @@ fn bypass_cell(
     } else {
         "Off. Click to turn it on, right-click to give it a control"
     });
+    crate::a11y::switch(&pressed, "On/Off", view.enabled);
+    crate::a11y::focus_ring(ui, &pressed);
     if pressed.clicked() {
         asked.bypass = Some(BypassAction::Toggle(!view.enabled));
     }
@@ -719,6 +721,8 @@ fn control_cell(
             );
             let mut on = current >= 0.5;
             let hit = theme::toggle(&mut child, &mut on, colour);
+            crate::a11y::switch(&hit, &param.name, on);
+            crate::a11y::focus_ring(&child, &hit);
             if hit.changed() {
                 current = if on { 1.0 } else { 0.0 };
                 changed = true;
@@ -760,6 +764,11 @@ fn control_cell(
                         }
                     }
                 });
+            crate::a11y::name(
+                &button,
+                egui::Role::ComboBox,
+                format!("{}: {}", param.name, control.reading),
+            );
             parts.push(button);
         }
         _ => {
@@ -781,6 +790,8 @@ fn control_cell(
                 current = value;
                 changed = true;
             }
+            crate::a11y::slider(&hit, &param.name, value, &control.reading);
+            crate::a11y::focus_ring(&child, &hit);
             parts.push(hit.on_hover_text(
                 "Drag to turn, Shift-drag for fine moves. Double-click for the default, \
                  right-click to give it a control",
@@ -2870,6 +2881,11 @@ impl App {
                     let hit =
                         theme::dial(ui, &mut current, travel.range.clone(), 28.0, colour, None)
                             .on_hover_text(App::end_meaning(a.source, high));
+                    let read = self.catalog.as_ref().map_or_else(
+                        || format!("{current:.2}"),
+                        |c| c.format(&travel.param, current),
+                    );
+                    crate::a11y::slider(&hit, word, current, &read);
                     if hit.changed() {
                         moved = Some((high, current));
                     }

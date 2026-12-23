@@ -108,6 +108,7 @@ A few things worth knowing on day one:
 - **Make a parallel branch** by dragging a block onto the dashed branch below the line, or by clicking the + on it.
 - **Move the fork and merge** by dragging their dots along the line.
 - **Undo, redo, save** are Ctrl+Z, Ctrl+Shift+Z, and Ctrl+S (Cmd on macOS).
+- **The chain from the keyboard.** Tab to a block. Left and Right walk the chain in the order the signal meets it, including a split, its lanes, and the join. Up and Down change lane. Space bypasses or enables the focused block. Shift+F10 opens its menu: change model, move earlier or later, move to the other lane, add a block before or after, copy, paste, remove. Ctrl+Shift+H (Cmd+Shift+H on macOS) speaks the whole chain. A focused knob turns with the arrow keys; Shift makes the step finer. On a StompStation PRO the same keys walk that pedal's chain, and Up and Down change lane inside a parallel bank.
 
 ## Handle with care
 

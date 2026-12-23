@@ -295,6 +295,18 @@ pub(crate) fn preset_row(ui: &mut Ui, row: &PresetRow, mode: RowMode) -> Respons
     let left = rect.left() + 8.0 + 27.0 + 9.0;
     let name = elided(ui, name, font, ink, right - left);
     paint_line(ui, name, left, y);
+    let mut spoken = format!("{} {}", row.slot, row.name);
+    if row.empty {
+        spoken = format!("{} empty", row.slot);
+    }
+    if row.edited {
+        spoken.push_str(", changes not saved");
+    }
+    if row.favourite {
+        spoken.push_str(", favourite");
+    }
+    crate::a11y::option(&response, spoken, row.selected);
+    crate::a11y::focus_ring(ui, &response);
     response
 }
 

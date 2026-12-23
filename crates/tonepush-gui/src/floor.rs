@@ -197,6 +197,13 @@ fn floor_chip(ui: &mut Ui, rect: Rect, chip: &FloorChip) -> egui::Response {
             Sense::click(),
         )
         .on_hover_text(format!("Edit {}", source_tag(chip.source)));
+    let spoken = if chip.empty {
+        format!("{}, nothing assigned", chip.first)
+    } else {
+        format!("{}, {}", chip.first, chip.second)
+    };
+    crate::a11y::name(&response, egui::Role::Button, spoken);
+    crate::a11y::focus_ring(ui, &response);
     if chip.empty {
         theme::paint::dashed_rect(
             ui.painter(),

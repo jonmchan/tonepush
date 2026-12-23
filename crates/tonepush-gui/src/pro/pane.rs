@@ -269,6 +269,50 @@ impl Panel {
             && (!persistent || (self.rollback.is_some() && self.read_only.is_none()))
     }
 
+    /// Turn a block on or off from the chain, as its own switch would.
+    /// Returns what to say, when the write went out.
+    pub(super) fn toggle_block(&mut self, group: &str) -> Option<String> {
+        if !self.face_enabled(false) {
+            return None;
+        }
+        if matches!(group, INPUT_GROUP | "output") {
+            return None;
+        }
+        let snapshot = self.snapshot.clone()?;
+        let prefix = format!("root\\app\\{group}\\");
+        let (path, description) = snapshot.app.iter().find(|(path, description)| {
+            path.as_str().strip_prefix(&prefix).is_some_and(|leaf| {
+                !leaf.contains('\\') && matches!(leaf, "on_off" | "enable" | "on")
+            }) && description.value.is_some()
+        })?;
+        let current = self
+            .drafts
+            .get(path.as_str())
+            .cloned()
+            .or_else(|| description.value.clone())?;
+        let (off, on) = toggle_choices(description)
+            .or_else(|| current.is_boolean().then(|| (false.into(), true.into())))?;
+        let lit = self
+            .drafts
+            .get(path.as_str())
+            .map_or_else(|| block_enabled(&snapshot, group), |value| *value == on);
+        let value = if lit { off } else { on };
+        self.send_edit(
+            Asked {
+                path: path.clone(),
+                description: description.clone(),
+                before: current,
+                value,
+            },
+            false,
+        );
+        Some(format!(
+            "{}, {}",
+            super::board::tile_name(group),
+            if lit { "off" } else { "on" }
+        ))
+    }
+
     /// Send one edit, kept in the drafts at once.
     fn send_edit(&mut self, asked: Asked, persistent: bool) {
         if asked.description.validate_value(&asked.value).is_err() {
@@ -843,6 +887,9 @@ impl Panel {
                 .on_hover_text(
                     "Drag to turn, Shift-drag for fine moves. Double-click for the default",
                 );
+                let spoken = format_node_value(description, &Value::from(f64::from(number)));
+                crate::a11y::slider(&hit, node_label(path, description), number, &spoken);
+                crate::a11y::focus_ring(&child, &hit);
                 let changed = if hit.double_clicked() {
                     default
                 } else if hit.changed() {
@@ -941,7 +988,10 @@ impl Panel {
                         .max_rect(Rect::from_center_size(face.center(), Vec2::new(34.0, 20.0))),
                 );
                 let mut lit = *on;
-                if theme::toggle(&mut child, &mut lit, colour).changed() {
+                let hit = theme::toggle(&mut child, &mut lit, colour);
+                crate::a11y::switch(&hit, node_label(path, description), lit);
+                crate::a11y::focus_ring(&child, &hit);
+                if hit.changed() {
                     asked = Some(Asked {
                         path: path.clone(),
                         description: description.clone(),
@@ -1494,6 +1544,23 @@ mod tests {
         assert!(!panel.face_enabled(true), "settings wait for a backup");
         panel.busy = true;
         assert!(!panel.face_enabled(false));
+    }
+
+    /// Space on a focused chain block turns it off, as its own switch would.
+    #[test]
+    fn a_chain_block_toggles_from_the_keyboard() {
+        let mut panel = Panel::new(egui::Context::default());
+        let (commands, _events) = panel.stand_in();
+        panel.show_demo();
+        assert_eq!(panel.toggle_block("gate").as_deref(), Some("Gate, off"));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Cmd::SetNode {
+                persistent: false,
+                ..
+            })
+        ));
+        assert_eq!(panel.toggle_block(INPUT_GROUP), None);
     }
 
     /// On 2.x a block's head says where it is in the chain and what it runs

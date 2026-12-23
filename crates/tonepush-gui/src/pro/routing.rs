@@ -762,6 +762,15 @@ impl Panel {
                         } else {
                             "The output: the preset's level and tempo"
                         });
+                    crate::a11y::option(
+                        &response,
+                        if input { "Input" } else { "Output" },
+                        live && self.picking.is_none() && self.selected_group == group,
+                    );
+                    crate::a11y::focus_ring(ui, &response);
+                    if live {
+                        self.remember_chain_stop(group, response.id);
+                    }
                     let selected = live && self.picking.is_none() && self.selected_group == group;
                     if selected {
                         notch = Some(centre.x);
@@ -798,6 +807,12 @@ impl Panel {
                         let hovered =
                             editable && !pinned && response.hovered() && self.route_drag.is_none();
                         paint_slot(ui, spot.rect, picked, hovered, stray.is_some());
+                        crate::a11y::option(
+                            &response,
+                            slot_words(chain, position, stray).replace('\n', ", "),
+                            picked,
+                        );
+                        crate::a11y::focus_ring(ui, &response);
                         if live
                             && response
                                 .on_hover_text(slot_words(chain, position, stray))
@@ -863,6 +878,16 @@ impl Panel {
                     }
                     if !live {
                         continue;
+                    }
+                    crate::a11y::option(
+                        &response,
+                        tile_words(&name, &caption, on, position, pinned, editable)
+                            .replace('\n', ", "),
+                        selected,
+                    );
+                    crate::a11y::focus_ring(ui, &response);
+                    if live {
+                        self.remember_chain_stop(&group, response.id);
                     }
                     let response = response
                         .on_hover_text(tile_words(&name, &caption, on, position, pinned, editable));

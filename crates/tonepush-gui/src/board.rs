@@ -21,6 +21,7 @@ use egui::epaint::CubicBezierShape;
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use hx_proto::preset::{Kind, Path};
 
+use crate::a11y;
 use crate::shell;
 use crate::theme::{self, Icon, Tier};
 use crate::{session, App, Cmd, Connection};
@@ -147,6 +148,41 @@ pub(crate) fn pieces(path: &Path) -> Vec<Piece> {
         pieces.push(Piece::Output(output));
     }
     pieces
+}
+
+/// One stop on the chain, in the order the signal meets it.
+///
+/// Splits and joins are stops of their own: a screen reader walks them the
+/// same way a person sees the fork and the merge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Slot(usize),
+}
+
+/// The slots of one path, in signal order: input, head, split, each lane,
+/// join, tail, output.
+pub(crate) fn walk(path: &Path) -> Vec<Stop> {
+    let mut stops = Vec::new();
+    if let Some(input) = path.input {
+        stops.push(Stop::Slot(input));
+    }
+    stops.extend(path.head.iter().copied().map(Stop::Slot));
+    if !path.lanes.is_empty() {
+        if let Some(split) = path.split {
+            stops.push(Stop::Slot(split));
+        }
+        for lane in &path.lanes {
+            stops.extend(lane.blocks.iter().copied().map(Stop::Slot));
+        }
+        if let Some(join) = path.join {
+            stops.push(Stop::Slot(join));
+        }
+    }
+    stops.extend(path.tail.iter().copied().map(Stop::Slot));
+    if let Some(output) = path.output {
+        stops.push(Stop::Slot(output));
+    }
+    stops
 }
 
 /// What a run of pieces takes along the line: the fixed width, and how many
@@ -999,6 +1035,7 @@ impl App {
         theme::paint::dots(ui.painter(), rect, theme::dot());
         let header_y = rect.top() + 10.0 + 10.0;
         if self.chain.is_empty() {
+            self.chain_stops.clear();
             let (text, busy) = if self.loading {
                 ("Loading from the pedal", true)
             } else if matches!(self.connection, Connection::Online) {
@@ -1076,6 +1113,7 @@ impl App {
 
         self.gap_rects.clear();
         self.block_rects.clear();
+        self.chain_stops.clear();
         self.ghost_target = None;
         let mut notch = None;
         let mut pick = None;
@@ -1156,7 +1194,299 @@ impl App {
             }
             self.selected = index;
         }
+        // Drawn as the board paints them; walked in the order the signal
+        // meets them, which is what Left and Right follow.
+        self.order_chain_stops();
         notch.map(|x| x - scrolled)
+    }
+
+    fn order_chain_stops(&mut self) {
+        let mut ids = std::collections::HashMap::new();
+        for (Stop::Slot(slot), id) in self.chain_stops.drain(..) {
+            ids.entry(slot).or_insert(id);
+        }
+        for path in &self.layout.paths {
+            for Stop::Slot(slot) in walk(path) {
+                if let Some(id) = ids.remove(&slot) {
+                    self.chain_stops.push((Stop::Slot(slot), id));
+                }
+            }
+        }
+    }
+
+    fn remember_stop(&mut self, slot: usize, id: egui::Id) {
+        if !self
+            .chain_stops
+            .iter()
+            .any(|(Stop::Slot(known), _)| *known == slot)
+        {
+            self.chain_stops.push((Stop::Slot(slot), id));
+        }
+    }
+
+    /// What a stop on the chain is called: its number, name, category,
+    /// whether it is on, and what drives it.
+    pub(crate) fn stop_name(&self, slot: usize) -> String {
+        let Some(index) = self.index_of(slot) else {
+            return format!("Slot {slot}");
+        };
+        let block = &self.chain[index];
+        match block.kind {
+            Kind::Input | Kind::Output => {
+                let mut name = self.slot_label(block);
+                if let Some(routing) = self.routing_name(block) {
+                    name = format!("{name}, {routing}");
+                }
+                name
+            }
+            Kind::Split => format!("{}, the signal forks here", self.slot_label(block)),
+            Kind::Join => format!("{}, the branches rejoin here", self.slot_label(block)),
+            _ => {
+                let facts = self.tile_facts(block);
+                let mut parts = vec![format!("{}", block.position + 1), facts.name];
+                if !facts.caption.is_empty() {
+                    parts.push(facts.caption);
+                }
+                parts.push(if facts.on { "on".into() } else { "off".into() });
+                for (driver, _) in &facts.drivers {
+                    parts.push(driver.clone());
+                }
+                if facts.snapshot {
+                    parts.push("snapshots".into());
+                }
+                parts.join(", ")
+            }
+        }
+    }
+
+    /// The whole chain, spoken as the signal runs.
+    pub(crate) fn chain_summary(&self) -> String {
+        if self.chain.is_empty() {
+            return "No chain loaded".into();
+        }
+        let mut sentences = Vec::new();
+        for (n, path) in self.layout.paths.iter().enumerate() {
+            if self.layout.paths.len() > 1 {
+                sentences.push(format!("Path {}.", n + 1));
+            }
+            let mut run = Vec::new();
+            let flush = |run: &mut Vec<String>, sentences: &mut Vec<String>| {
+                if !run.is_empty() {
+                    sentences.push(format!("{}.", run.join(". ")));
+                    run.clear();
+                }
+            };
+            if let Some(input) = path.input {
+                run.push(self.stop_name(input));
+            }
+            for slot in &path.head {
+                run.push(self.stop_name(*slot));
+            }
+            if !path.lanes.is_empty() {
+                if let Some(split) = path.split {
+                    run.push(self.stop_name(split));
+                }
+                flush(&mut run, &mut sentences);
+                for (lane, plan) in path.lanes.iter().enumerate() {
+                    let letter = ["A", "B", "C", "D"][lane.min(3)];
+                    if plan.blocks.is_empty() {
+                        sentences.push(format!("Lane {letter}: empty."));
+                    } else {
+                        let names: Vec<String> = plan
+                            .blocks
+                            .iter()
+                            .map(|slot| self.stop_name(*slot))
+                            .collect();
+                        sentences.push(format!("Lane {letter}: {}.", names.join(". ")));
+                    }
+                }
+                if let Some(join) = path.join {
+                    run.push(self.stop_name(join));
+                }
+            }
+            for slot in &path.tail {
+                run.push(self.stop_name(*slot));
+            }
+            if let Some(output) = path.output {
+                run.push(self.stop_name(output));
+            }
+            flush(&mut run, &mut sentences);
+        }
+        sentences.join(" ")
+    }
+
+    /// Keys while a chain stop has the keyboard.
+    pub(crate) fn chain_keys(&mut self, ctx: &egui::Context) {
+        if ctx.any_popup_open() || self.display_only {
+            return;
+        }
+        let hear = ctx.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                egui::Key::H,
+            ))
+        });
+        if hear && !self.chain.is_empty() {
+            self.announce = Some(self.chain_summary());
+        }
+        let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+            return;
+        };
+        let Some(at) = self.chain_stops.iter().position(|(_, id)| *id == focused) else {
+            return;
+        };
+        let Stop::Slot(slot) = self.chain_stops[at].0;
+        let step = ctx.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                1
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                -1
+            } else {
+                0
+            }
+        });
+        if step != 0 {
+            let next = (at as i32 + step).clamp(0, self.chain_stops.len() as i32 - 1) as usize;
+            let id = self.chain_stops[next].1;
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            let Stop::Slot(next_slot) = self.chain_stops[next].0;
+            if let Some(index) = self.index_of(next_slot) {
+                self.selected = index;
+            }
+            return;
+        }
+        let lane_step = ctx.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                1
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                -1
+            } else {
+                0
+            }
+        });
+        if lane_step != 0 {
+            if let Some(next_slot) = self.lane_neighbour(slot, lane_step) {
+                if let Some((_, id)) = self
+                    .chain_stops
+                    .iter()
+                    .find(|(Stop::Slot(found), _)| *found == next_slot)
+                {
+                    let id = *id;
+                    ctx.memory_mut(|memory| memory.request_focus(id));
+                }
+                if let Some(index) = self.index_of(next_slot) {
+                    self.selected = index;
+                }
+            }
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            if let Some(index) = self.index_of(slot) {
+                let block = &self.chain[index];
+                if self.is_effect(block) && matches!(self.connection, Connection::Online) {
+                    let enabled = !block.enabled;
+                    let name = self.slot_label(block);
+                    self.edit(Cmd::SetEnabled {
+                        block: block.position,
+                        enabled,
+                    });
+                    self.announce = Some(format!("{name}, {}", if enabled { "on" } else { "off" }));
+                }
+            }
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+            if let Some(index) = self.index_of(slot) {
+                let block = self.chain[index].clone();
+                if self.is_effect(&block) && matches!(self.connection, Connection::Online) {
+                    self.edit(Cmd::ClearBlock(block.position));
+                    self.announce = Some(format!("Removed {}", self.slot_label(&block)));
+                }
+            }
+        }
+    }
+
+    /// The block at the same place on the lane above or below, if there is one.
+    fn lane_neighbour(&self, slot: usize, direction: i32) -> Option<usize> {
+        for path in &self.layout.paths {
+            for (lane, plan) in path.lanes.iter().enumerate() {
+                let Some(at) = plan.blocks.iter().position(|found| *found == slot) else {
+                    continue;
+                };
+                let next = lane as i32 + direction;
+                if next < 0 || next as usize >= path.lanes.len() {
+                    return None;
+                }
+                let other = &path.lanes[next as usize];
+                return other
+                    .blocks
+                    .get(at)
+                    .copied()
+                    .or_else(|| other.blocks.last().copied());
+            }
+        }
+        None
+    }
+
+    fn path_of(&self, slot: usize) -> Option<&Path> {
+        self.layout
+            .paths
+            .iter()
+            .find(|path| walk(path).iter().any(|Stop::Slot(found)| *found == slot))
+    }
+
+    /// Where a block moved to the other lane would go: the matching place,
+    /// or the end of that lane.
+    fn other_lane_target(&self, slot: usize) -> Option<usize> {
+        let path = self.path_of(slot)?;
+        for (lane, plan) in path.lanes.iter().enumerate() {
+            let Some(at) = plan.blocks.iter().position(|found| *found == slot) else {
+                continue;
+            };
+            if path.lanes.len() != 2 {
+                return None;
+            }
+            let other = path.lanes.get(1 - lane)?;
+            return other
+                .blocks
+                .get(at)
+                .copied()
+                .or(other.blocks.last().copied())
+                .or(Some(other.span.start));
+        }
+        None
+    }
+
+    /// The slot a block added after this one would go before.
+    fn add_after_slot(&self, slot: usize) -> Option<usize> {
+        let path = self.path_of(slot)?;
+        let stops = walk(path);
+        let at = stops.iter().position(|Stop::Slot(found)| *found == slot)?;
+        stops.get(at + 1).map(|Stop::Slot(next)| *next)
+    }
+
+    /// The slot after the next block in this lane, for moving later.
+    fn slot_after_next(&self, slot: usize) -> Option<usize> {
+        let lane = self.lane_blocks(slot);
+        let at = lane.iter().position(|found| *found == slot)?;
+        let next = *lane.get(at + 1)?;
+        self.add_after_slot(next)
+    }
+
+    fn lane_blocks(&self, slot: usize) -> Vec<usize> {
+        let Some(path) = self.path_of(slot) else {
+            return Vec::new();
+        };
+        if path.head.contains(&slot) {
+            return path.head.clone();
+        }
+        if path.tail.contains(&slot) {
+            return path.tail.clone();
+        }
+        path.lanes
+            .iter()
+            .find(|lane| lane.blocks.contains(&slot))
+            .map(|lane| lane.blocks.clone())
+            .unwrap_or_default()
     }
 
     /// The board's header: the block count and the path, or what the page is
@@ -1252,11 +1582,13 @@ impl App {
             if dragging {
                 continue;
             }
+            // Pointer only: adding from the keyboard is on the block menu,
+            // so Tab walks the chain rather than every gap in the wire.
             let response = ui
                 .interact(
                     *rect,
                     ui.scope_id().with(("gap", *before, rect.top() as i32)),
-                    Sense::click(),
+                    Sense::CLICK,
                 )
                 .on_hover_text("Add a block here");
             if inserting == Some(*before) || response.hovered() {
@@ -1292,6 +1624,9 @@ impl App {
                 .interact(hit, ui.scope_id().with(("junction", *slot)), sense)
                 .on_hover_cursor(egui::CursorIcon::Grab)
                 .on_hover_text(format!("{label}\n{what}"));
+            a11y::name(&response, egui::Role::Button, self.stop_name(*slot));
+            a11y::focus_ring(ui, &response);
+            self.remember_stop(*slot, response.id);
             let selected = index == self.selected || held;
             let ring = if selected {
                 theme::text()
@@ -1345,6 +1680,9 @@ impl App {
                 } else {
                     "The output: where the signal goes"
                 });
+            a11y::option(&response, self.stop_name(*slot), index == self.selected);
+            a11y::focus_ring(ui, &response);
+            self.remember_stop(*slot, response.id);
             let selected = index == self.selected;
             // The short name under the jack: Multi, not every input it
             // gathers, which the block's own head spells out.
@@ -1379,6 +1717,9 @@ impl App {
                 Sense::hover()
             };
             let response = ui.interact(*rect, ui.scope_id().with(("tile", *slot)), sense);
+            a11y::option(&response, self.stop_name(*slot), index == self.selected);
+            a11y::focus_ring(ui, &response);
+            self.remember_stop(*slot, response.id);
             let selected = index == self.selected && !self.display_only;
             if selected {
                 notch = Some(rect.center().x);
@@ -1427,11 +1768,58 @@ impl App {
             if facts.effect {
                 let copied = self.copied_block;
                 let mut action = None;
-                theme::menu(220.0).show_context(&response, |ui| {
+                let by_key = response.has_focus()
+                    && ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
+                    });
+                let lane = self.lane_blocks(*slot);
+                let place = lane.iter().position(|found| found == slot);
+                let other_lane = self.other_lane_target(*slot).is_some();
+                let add_after = self.add_after_slot(*slot);
+                theme::context_menu_or_key(&response, by_key, 240.0, |ui| {
                     theme::menu_header(ui, &facts.name, Some(&facts.caption));
                     if theme::menu_item(ui, Some(Icon::LayoutGrid), "Change model…", None).clicked()
                     {
                         action = Some(TileAction::Change);
+                    }
+                    if theme::menu_item(
+                        ui,
+                        None,
+                        if facts.on { "Bypass" } else { "Enable" },
+                        Some("Space"),
+                    )
+                    .clicked()
+                    {
+                        action = Some(TileAction::Bypass);
+                    }
+                    theme::menu_separator(ui);
+                    if place.is_some_and(|at| at > 0) {
+                        if theme::menu_item(ui, None, "Move earlier", None).clicked() {
+                            action = Some(TileAction::MoveEarlier);
+                        }
+                    } else {
+                        theme::menu_disabled(ui, None, "Move earlier", Some("already first"));
+                    }
+                    if place.is_some_and(|at| at + 1 < lane.len()) {
+                        if theme::menu_item(ui, None, "Move later", None).clicked() {
+                            action = Some(TileAction::MoveLater);
+                        }
+                    } else {
+                        theme::menu_disabled(ui, None, "Move later", Some("already last"));
+                    }
+                    if other_lane
+                        && theme::menu_item(ui, None, "Move to the other lane", None).clicked()
+                    {
+                        action = Some(TileAction::MoveLane);
+                    }
+                    theme::menu_separator(ui);
+                    if theme::menu_item(ui, None, "Add a block before", None).clicked() {
+                        action = Some(TileAction::AddBefore);
+                    }
+                    if add_after.is_some()
+                        && theme::menu_item(ui, None, "Add a block after", None).clicked()
+                    {
+                        action = Some(TileAction::AddAfter);
                     }
                     theme::menu_separator(ui);
                     if theme::menu_item(ui, Some(Icon::Copy), "Copy", None).clicked() {
@@ -1459,9 +1847,57 @@ impl App {
                         self.selected = index;
                         self.open_browser_swap();
                     }
+                    Some(TileAction::Bypass) => {
+                        let enabled = !block.enabled;
+                        self.edit(Cmd::SetEnabled {
+                            block: block.position,
+                            enabled,
+                        });
+                        self.announce = Some(format!(
+                            "{}, {}",
+                            facts.name,
+                            if enabled { "on" } else { "off" }
+                        ));
+                    }
+                    Some(TileAction::MoveEarlier) => {
+                        if let Some(before) = place.and_then(|at| lane.get(at.wrapping_sub(1))) {
+                            self.edit(Cmd::MoveBlockBefore {
+                                from: *slot,
+                                before: *before,
+                            });
+                            self.announce = Some(format!("Moved {} earlier", facts.name));
+                        }
+                    }
+                    Some(TileAction::MoveLater) => {
+                        if let Some(after) = self.slot_after_next(*slot) {
+                            self.edit(Cmd::MoveBlockBefore {
+                                from: *slot,
+                                before: after,
+                            });
+                            self.announce = Some(format!("Moved {} later", facts.name));
+                        }
+                    }
+                    Some(TileAction::MoveLane) => {
+                        if let Some(before) = self.other_lane_target(*slot) {
+                            self.edit(Cmd::MoveBlockBefore {
+                                from: *slot,
+                                before,
+                            });
+                            self.announce = Some(format!("Moved {} to the other lane", facts.name));
+                        }
+                    }
+                    Some(TileAction::AddBefore) => self.open_browser_insert(*slot),
+                    Some(TileAction::AddAfter) => {
+                        if let Some(before) = add_after {
+                            self.open_browser_insert(before);
+                        }
+                    }
                     Some(TileAction::Copy) => self.copy_block(*slot, &block),
                     Some(TileAction::Paste) => self.paste_block(*slot),
-                    Some(TileAction::Remove) => self.edit(Cmd::ClearBlock(block.position)),
+                    Some(TileAction::Remove) => {
+                        self.edit(Cmd::ClearBlock(block.position));
+                        self.announce = Some(format!("Removed {}", facts.name));
+                    }
                     None => {}
                 }
             }
@@ -1515,6 +1951,12 @@ impl App {
         let response = ui
             .interact(rect, ui.scope_id().with("ghost-branch"), Sense::click())
             .on_hover_text("Add a block on a parallel branch, or drag one down here");
+        a11y::name(
+            &response,
+            egui::Role::Button,
+            "Add a block on a parallel branch",
+        );
+        a11y::focus_ring(ui, &response);
         self.ghost_target = Some((at, rect));
         let hot = response.hovered() || self.dragging.is_some();
         let ink = if hot {
@@ -1823,6 +2265,12 @@ pub(crate) fn horizontal_fade(ui: &Ui, rect: Rect) {
 /// What a tile's menu was asked.
 enum TileAction {
     Change,
+    Bypass,
+    MoveEarlier,
+    MoveLater,
+    MoveLane,
+    AddBefore,
+    AddAfter,
     Copy,
     Paste,
     Remove,
@@ -1854,6 +2302,26 @@ mod tests {
             ],
             tail: vec![5, 6],
         }
+    }
+
+    #[test]
+    fn a_path_is_walked_in_the_order_the_signal_meets_it() {
+        assert_eq!(
+            walk(&stomp()),
+            [
+                Stop::Slot(0),
+                Stop::Slot(1),
+                Stop::Slot(2),
+                Stop::Slot(3),
+                Stop::Slot(10),
+                Stop::Slot(4),
+                Stop::Slot(11),
+                Stop::Slot(19),
+                Stop::Slot(5),
+                Stop::Slot(6),
+                Stop::Slot(9),
+            ]
+        );
     }
 
     #[test]

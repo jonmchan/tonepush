@@ -1477,6 +1477,38 @@ pub fn dial(
     if response.drag_stopped() {
         ui.data_mut(|data| data.remove_temp::<f32>(continuous));
     }
+    if response.has_focus() && span.abs() > f32::EPSILON {
+        let step = span.abs() / 100.0;
+        let fine = ui.input(|input| input.modifiers.shift);
+        let amount = if fine { step / 10.0 } else { step };
+        let nudge = ui.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+            {
+                amount
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+            {
+                -amount
+            } else if input.modifiers.shift
+                && (input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp)
+                    || input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight))
+            {
+                amount
+            } else if input.modifiers.shift
+                && (input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown)
+                    || input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft))
+            {
+                -amount
+            } else {
+                0.0
+            }
+        });
+        if nudge != 0.0 {
+            *value = (*value + nudge).clamp(min.min(max), max.max(min));
+            response.mark_changed();
+        }
+    }
     if ui.is_rect_visible(rect) {
         let fraction = |v: f32| {
             if span.abs() > f32::EPSILON {

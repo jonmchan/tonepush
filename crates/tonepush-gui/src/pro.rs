@@ -302,6 +302,12 @@ pub(crate) struct Panel {
     read_only: Option<String>,
     tab: Tab,
     selected_group: String,
+    /// The chain stops drawn this frame, in signal order, with the widget
+    /// that holds each one. Walked with Left and Right.
+    chain_stops: Vec<(String, egui::Id)>,
+    /// What a screen reader should say without moving focus: a chain
+    /// summary, or a block turned on or off.
+    pub(crate) announce: Option<String>,
     search: String,
     drafts: BTreeMap<String, Value>,
     saved_drafts: BTreeMap<String, Value>,
@@ -439,6 +445,8 @@ impl Panel {
             read_only: None,
             tab: Tab::Backups,
             selected_group: String::new(),
+            chain_stops: Vec::new(),
+            announce: None,
             search: String::new(),
             drafts: BTreeMap::new(),
             saved_drafts: BTreeMap::new(),

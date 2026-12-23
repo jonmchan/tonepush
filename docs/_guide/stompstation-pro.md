@@ -58,7 +58,9 @@ its block holds:
 - IR shows the selected impulse response.
 
 A dashed tile marked OFF is a block that is off. Click a tile, or a jack for
-the input and output settings, to edit it below the board. The block's on/off
+the input and output settings, to edit it below the board. Tab to a tile, then
+Left and Right walk the chain, Space turns the focused block on or off, and
+Ctrl+Shift+H (Cmd+Shift+H on macOS) speaks the whole chain. The block's on/off
 is drawn as the footswitch it is; a NAM model or an impulse response is a wide
 cell whose **Change** lists every one the pedal holds; every other control is a
 knob, a switch or a menu, as the pedal's live schema describes it. Drag a knob,

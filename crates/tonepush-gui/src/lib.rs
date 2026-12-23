@@ -8,6 +8,7 @@ use std::time::Duration;
 use egui::RichText;
 use hx_catalog::{Catalog, Kind};
 
+mod a11y;
 /// Public so the desktop entry point can bring an older library across before
 /// the first window opens. Nothing else here needs to be.
 mod account;
@@ -403,6 +404,12 @@ pub struct App {
     /// copied into this preset or another; remembering only the slot pasted
     /// whatever had come to be there.
     copied_block: bool,
+    /// What a screen reader should say without moving focus: a chain
+    /// summary, a bypass, a move.
+    announce: Option<String>,
+    /// The chain stops drawn this frame, in signal order, with the widget
+    /// that holds each one.
+    chain_stops: Vec<(board::Stop, egui::Id)>,
     /// A copied preset: its name, and the document verbatim. Held in the app
     /// rather than the system clipboard because it is binary, and because
     /// pasting it into a text field would only produce noise.
@@ -1521,6 +1528,8 @@ impl App {
             chain: Vec::new(),
             layout: hx_proto::preset::Layout::default(),
             copied_block: false,
+            announce: None,
+            chain_stops: Vec::new(),
             clipboard: None,
             pending_copy: CopyTarget::Clipboard,
             dirty: false,
@@ -2295,6 +2304,7 @@ impl App {
     /// design screenshots can draw the editor without a native window.
     pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        a11y::name_window(&ctx, "TonePush");
         // Every token this frame reads the theme egui resolved for it.
         theme::follow(&ctx);
         let tier = theme::Tier::now(&ctx);
@@ -2323,6 +2333,14 @@ impl App {
             self.shortcuts(&ctx);
         }
         self.frame_shortcuts(&ctx, tier);
+        if pro_active {
+            self.pro.chain_keys(&ctx);
+            if let Some(text) = self.pro.announce.take() {
+                self.announce = Some(text);
+            }
+        } else {
+            self.chain_keys(&ctx);
+        }
         self.observe_library_device();
         self.finish_extraction();
         // Both arrive from a thread and neither belongs to any one page: one
@@ -2370,10 +2388,16 @@ impl App {
                 if pro_active {
                     let note = self.pro_library_note();
                     self.pro.body_top(ui, tier);
+                    if let Some(text) = &self.announce {
+                        a11y::announce(ui, text);
+                    }
                     self.library_pane(ui, tier);
                     self.pro.body_pane(ui, tier, &note);
                 } else {
                     self.signal_chain(ui);
+                    if let Some(text) = &self.announce {
+                        a11y::announce(ui, text);
+                    }
                     self.library_pane(ui, tier);
                     if self.shows_floor(tier, ui.available_rect_before_wrap().height()) {
                         self.floor(ui, tier);
