@@ -6798,12 +6798,48 @@ impl App {
                 .interact(
                     hit,
                     ui.scope_id().with(("eq-band", freq_id)),
-                    egui::Sense::drag(),
+                    egui::Sense::click_and_drag(),
                 )
                 .on_hover_text(format!(
                     "{name} - {:.0} Hz, {:+.1} dB, Q {:.2}\ndrag to move, scroll to narrow",
                     band.freq, band.gain_db, band.q
                 ));
+            let reading = format!(
+                "{:.0} Hz, {:+.1} dB, Q {:.2}",
+                band.freq, band.gain_db, band.q
+            );
+            a11y::slider(&response, format!("{name} band"), band.gain_db, &reading);
+            a11y::focus_ring(ui, &response);
+            if response.has_focus() {
+                let finer = ui.input(|input| input.modifiers.shift);
+                let freq_step = if finer { 1.01 } else { 1.03 };
+                let gain_step = if finer { 0.1 } else { 0.5 };
+                ui.input_mut(|input| {
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                        || input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight)
+                    {
+                        writes.push((
+                            freq_id,
+                            (band.freq * freq_step).clamp(eq::MIN_HZ, eq::MAX_HZ),
+                        ));
+                    } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                        || input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft)
+                    {
+                        writes.push((
+                            freq_id,
+                            (band.freq / freq_step).clamp(eq::MIN_HZ, eq::MAX_HZ),
+                        ));
+                    } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                        || input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp)
+                    {
+                        writes.push((gain_id, (band.gain_db + gain_step).clamp(-12.0, 12.0)));
+                    } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                        || input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown)
+                    {
+                        writes.push((gain_id, (band.gain_db - gain_step).clamp(-12.0, 12.0)));
+                    }
+                });
+            }
             if response.dragged() {
                 let p = response.interact_pointer_pos().unwrap_or(at);
                 let freq = hz_of(p.x).clamp(eq::MIN_HZ, eq::MAX_HZ);
@@ -6869,12 +6905,48 @@ impl App {
             let hit = egui::Rect::from_center_size(at, egui::Vec2::new(14.0, 22.0));
             let off = (value - parked).abs() < 0.5;
             let response = ui
-                .interact(hit, ui.scope_id().with(("eq-cut", id)), egui::Sense::drag())
+                .interact(
+                    hit,
+                    ui.scope_id().with(("eq-cut", id)),
+                    egui::Sense::click_and_drag(),
+                )
                 .on_hover_text(if off {
                     format!("{name} - off\ndrag into the band to use it")
                 } else {
                     format!("{name} - {value:.0} Hz\ndrag to move")
                 });
+            let reading = if off {
+                "off".to_owned()
+            } else {
+                format!("{value:.0} Hz")
+            };
+            a11y::slider(&response, name, value, &reading);
+            a11y::focus_ring(ui, &response);
+            if response.has_focus() {
+                let finer = ui.input(|input| input.modifiers.shift);
+                let step = if finer { 1.01 } else { 1.03 };
+                ui.input_mut(|input| {
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                        || input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight)
+                    {
+                        let next = if off {
+                            eq::MIN_HZ.max(40.0)
+                        } else {
+                            (value * step).clamp(eq::MIN_HZ, eq::MAX_HZ)
+                        };
+                        writes.push((id, next));
+                    } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                        || input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft)
+                    {
+                        let next = if off {
+                            eq::MAX_HZ.min(16_000.0)
+                        } else {
+                            (value / step).clamp(eq::MIN_HZ, eq::MAX_HZ)
+                        };
+                        writes.push((id, next));
+                    }
+                });
+            }
             if response.dragged() {
                 let p = response.interact_pointer_pos().unwrap_or(at);
                 writes.push((id, hz_of(p.x).clamp(eq::MIN_HZ, eq::MAX_HZ)));

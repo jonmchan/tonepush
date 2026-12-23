@@ -13,6 +13,7 @@
 
 use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
+use crate::a11y;
 use crate::config::PaneSize;
 use crate::shell;
 use crate::theme::{self, Icon, Tier};
@@ -220,6 +221,12 @@ impl App {
             )
             .on_hover_cursor(egui::CursorIcon::ResizeVertical)
             .on_hover_text("Drag to resize the library; double-click to fold it (Ctrl L)");
+        a11y::name(
+            &response,
+            egui::Role::Slider,
+            "Resize the library. Drag, or double-click to fold it",
+        );
+        a11y::focus_ring(ui, &response);
         let grip = Rect::from_center_size(
             Pos2::new(full.center().x, full.top() + 0.5),
             Vec2::new(34.0, 4.0),
@@ -402,11 +409,11 @@ impl App {
 
     /// The folded pane's way back: its name and its key.
     fn folded_tools(&mut self, ui: &mut Ui, tier: Tier) {
-        if theme::IconButton::new(Icon::PanelBottomOpen)
+        let open = theme::IconButton::new(Icon::PanelBottomOpen)
             .show(ui)
-            .on_hover_text("Show the library (Ctrl L)")
-            .clicked()
-        {
+            .on_hover_text("Show the library (Ctrl L)");
+        a11y::icon_button(&open, "Show the library (Ctrl L)");
+        if open.clicked() {
             self.toggle_library(tier);
         }
         theme::keycaps(ui, &["Ctrl L"]);
@@ -428,25 +435,27 @@ impl App {
     /// filter, scope, columns and account share one menu, and the details
     /// open over the table from their own button.
     fn pane_tools(&mut self, ui: &mut Ui, tier: Tier) {
-        if theme::IconButton::new(Icon::PanelBottomClose)
+        let fold = theme::IconButton::new(Icon::PanelBottomClose)
             .show(ui)
-            .on_hover_text("Fold the library to its tabs (Ctrl L)")
-            .clicked()
-        {
+            .on_hover_text("Fold the library to its tabs (Ctrl L)");
+        a11y::icon_button(&fold, "Fold the library to its tabs (Ctrl L)");
+        if fold.clicked() {
             self.toggle_library(tier);
         }
         let showing = self.lib_showing;
         let mine = showing == LibraryView::Cloud && self.pane.cloud_scope == CloudScope::Mine;
         if tier == Tier::S {
             if showing != LibraryView::Setlists {
+                let details_hint = if self.pane.details {
+                    "Hide the details"
+                } else {
+                    "Show the chosen tone's details"
+                };
                 let details = theme::IconButton::new(Icon::Info)
                     .on(self.pane.details)
                     .show(ui)
-                    .on_hover_text(if self.pane.details {
-                        "Hide the details"
-                    } else {
-                        "Show the chosen tone's details"
-                    });
+                    .on_hover_text(details_hint);
+                a11y::icon_button(&details, details_hint);
                 if details.clicked() {
                     self.pane.details = !self.pane.details;
                 }
@@ -454,6 +463,7 @@ impl App {
             let tools = theme::IconButton::new(Icon::SlidersHorizontal)
                 .show(ui)
                 .on_hover_text("Filter, pedals, columns and account");
+            a11y::icon_button(&tools, "Filter, pedals, columns and account");
             theme::menu(240.0)
                 .placement(fastframe_ui::PopoverPlacement::BottomEnd)
                 .show(&tools, |ui| {
@@ -619,6 +629,8 @@ fn pane_tab(
             theme::accent(),
         );
         shell::paint_line(ui, galley, rect.left() + 32.0, y);
+        a11y::option(&response, words, false);
+        a11y::focus_ring(ui, &response);
         return response;
     }
     let label_width = shell::galley(ui, label, theme::medium(13.0), theme::text())
@@ -657,7 +669,7 @@ fn pane_tab(
         );
     }
     let galley = shell::galley(ui, label, theme::medium(13.0), ink);
-    let count = count.map(|count| {
+    let count_galley = count.map(|count| {
         shell::galley(
             ui,
             count,
@@ -674,8 +686,8 @@ fn pane_tab(
     let label_width = galley.size().x;
     shell::paint_line(ui, galley, x, y);
     x += label_width;
-    if let Some(count) = count {
-        shell::paint_line(ui, count, x + 7.0, y);
+    if let Some(count_galley) = count_galley {
+        shell::paint_line(ui, count_galley, x + 7.0, y);
     }
     if on && underline {
         let bar = Rect::from_min_max(
@@ -685,6 +697,12 @@ fn pane_tab(
         ui.painter()
             .rect_filled(bar, CornerRadius::same(2), theme::text());
     }
+    let spoken = match count {
+        Some(count) => format!("{label}, {count}"),
+        None => label.to_owned(),
+    };
+    a11y::option(&response, spoken, on);
+    a11y::focus_ring(ui, &response);
     response
 }
 

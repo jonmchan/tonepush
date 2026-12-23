@@ -701,14 +701,16 @@ impl App {
         }
         let title_galley = shell::galley(
             &head_ui,
-            title,
+            &title,
             theme::semibold(theme::TITLE),
             theme::text(),
         );
         let subtitle_galley =
-            shell::galley(&head_ui, subtitle, theme::regular(12.0), theme::muted());
+            shell::galley(&head_ui, &subtitle, theme::regular(12.0), theme::muted());
         let words_width = title_galley.size().x.max(subtitle_galley.size().x);
-        let (words, _) = head_ui.allocate_exact_size(Vec2::new(words_width, 36.0), Sense::hover());
+        let (words, heading) =
+            head_ui.allocate_exact_size(Vec2::new(words_width, 36.0), Sense::hover());
+        crate::a11y::name(&heading, egui::Role::Label, format!("{title}. {subtitle}"));
         shell::paint_line(&head_ui, title_galley, words.left(), words.top() + 9.5);
         shell::paint_line(&head_ui, subtitle_galley, words.left(), words.top() + 27.0);
         head_ui.add_space(8.0);
@@ -748,11 +750,11 @@ impl App {
             }
             _ => "Close (Esc)".to_owned(),
         };
-        if theme::IconButton::new(Icon::Close)
+        let close = theme::IconButton::new(Icon::Close)
             .show(&mut right_ui)
-            .on_hover_text(close_hint)
-            .clicked()
-        {
+            .on_hover_text(&close_hint);
+        crate::a11y::icon_button(&close, close_hint);
+        if close.clicked() {
             asked = Some(if trying.is_some() {
                 Asked::PutBack
             } else {
@@ -763,20 +765,20 @@ impl App {
         right_ui
             .painter()
             .rect_filled(sep, CornerRadius::ZERO, theme::line());
-        if theme::IconButton::new(Icon::List)
+        let list = theme::IconButton::new(Icon::List)
             .on(browser.list)
             .show(&mut right_ui)
-            .on_hover_text("Show as a list")
-            .clicked()
-        {
+            .on_hover_text("Show as a list");
+        crate::a11y::icon_button(&list, "Show as a list");
+        if list.clicked() {
             browser.list = true;
         }
-        if theme::IconButton::new(Icon::LayoutGrid)
+        let cards = theme::IconButton::new(Icon::LayoutGrid)
             .on(!browser.list)
             .show(&mut right_ui)
-            .on_hover_text("Show as cards")
-            .clicked()
-        {
+            .on_hover_text("Show as cards");
+        crate::a11y::icon_button(&cards, "Show as cards");
+        if cards.clicked() {
             browser.list = false;
         }
         if let Some(room) = room {
@@ -847,21 +849,22 @@ impl App {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         rail_ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
+        let mut rail_ids: Vec<egui::Id> = Vec::new();
         egui::ScrollArea::vertical()
             .id_salt("browser-rail-scroll")
             .auto_shrink([false, false])
             .show(&mut rail_ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut chose = None;
-                if rail_row(
+                let recent = rail_row(
                     ui,
                     RailRow::Icon(Icon::History),
                     "Recent",
                     recent_models.len(),
                     !searching && showing == Rail::Recent,
-                )
-                .clicked()
-                {
+                );
+                rail_ids.push(recent.id);
+                if recent.clicked() {
                     chose = Some(Rail::Recent);
                 }
                 let (sep, _) =
@@ -873,7 +876,9 @@ impl App {
                 );
                 for (id, name, count) in &categories {
                     let on = !searching && showing == Rail::Category(*id);
-                    if rail_row(ui, RailRow::Category(name), name, *count, on).clicked() {
+                    let row = rail_row(ui, RailRow::Category(name), name, *count, on);
+                    rail_ids.push(row.id);
+                    if row.clicked() {
                         chose = Some(Rail::Category(*id));
                     }
                 }
@@ -917,6 +922,8 @@ impl App {
             }
         };
         cards_ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
+        let mut model_ids: Vec<egui::Id> = Vec::new();
+        let mut model_columns = 1usize;
         egui::ScrollArea::vertical()
             .id_salt(("browser-models", format!("{showing:?}"), open, searching))
             .auto_shrink([false, false])
@@ -960,10 +967,16 @@ impl App {
                     } else {
                         "Nothing here".to_owned()
                     };
-                    let words =
-                        shell::galley(ui, text, theme::regular(theme::BODY), theme::muted());
+                    let words = shell::galley(
+                        ui,
+                        text.clone(),
+                        theme::regular(theme::BODY),
+                        theme::muted(),
+                    );
                     let width = words.size().x;
-                    ui.allocate_exact_size(Vec2::new(inner.width(), 120.0), Sense::hover());
+                    let (_, empty) =
+                        ui.allocate_exact_size(Vec2::new(inner.width(), 120.0), Sense::hover());
+                    crate::a11y::name(&empty, egui::Role::Label, text);
                     shell::paint_line(
                         ui,
                         words,
@@ -991,6 +1004,7 @@ impl App {
                             Some(short) => response.on_hover_text(short),
                             None => response,
                         };
+                        model_ids.push(response.id);
                         if response.clicked() {
                             asked = Some(Asked::Pick(model.id.clone()));
                         }
@@ -1001,6 +1015,7 @@ impl App {
                 let gap = 12.0;
                 let width = cards.width() - 32.0;
                 let columns = (((width + gap) / (156.0 + gap)).floor() as usize).max(3);
+                model_columns = columns;
                 let card = ((width - gap * (columns as f32 - 1.0)) / columns as f32).floor();
                 ui.add_space(14.0);
                 for chunk in models.chunks(columns) {
@@ -1016,7 +1031,7 @@ impl App {
                                 .as_ref()
                                 .and_then(|p| p.short.clone())
                                 .unwrap_or_else(|| card_hover(&model.name, badge));
-                            if model_card(
+                            let response = model_card(
                                 ui,
                                 &model.name,
                                 &face,
@@ -1025,9 +1040,9 @@ impl App {
                                 badge,
                                 price.as_ref(),
                             )
-                            .on_hover_text(hover)
-                            .clicked()
-                            {
+                            .on_hover_text(hover);
+                            model_ids.push(response.id);
+                            if response.clicked() {
                                 asked = Some(Asked::Pick(model.id.clone()));
                             }
                         }
@@ -1124,11 +1139,21 @@ impl App {
                 overflow_character: Some('…'),
             };
             let galley = words_ui.painter().layout_job(job);
-            let (place, _) = words_ui.allocate_exact_size(galley.size(), Sense::hover());
+            let (place, playing_words) =
+                words_ui.allocate_exact_size(galley.size(), Sense::hover());
+            crate::a11y::name(
+                &playing_words,
+                egui::Role::Label,
+                format!(
+                    "{name} is playing on the pedal in {original}'s place. Its knobs start at their defaults."
+                ),
+            );
             words_ui
                 .painter()
                 .galley(place.min, galley, Color32::PLACEHOLDER);
         }
+
+        browser_keys(ui, search_focused, &rail_ids, &model_ids, model_columns);
 
         // Keys: Escape puts back or closes, Enter keeps. Not while another
         // field has the keyboard: its Enter and Escape are its own.
@@ -1173,8 +1198,18 @@ impl App {
             Some(Asked::Pick(_)) => {
                 if let Some(pick) = pick {
                     let id = pick.0.clone();
+                    let name = pick.1.clone();
+                    let inserting = matches!(
+                        self.browser.as_ref().map(|browser| &browser.target),
+                        Some(Target::Insert { .. })
+                    );
                     if self.pick_model(pick) {
                         self.remember_model(&id);
+                        self.announce = Some(if inserting {
+                            format!("Added {name}")
+                        } else {
+                            format!("{name} is playing on the pedal")
+                        });
                     }
                 }
             }
@@ -1314,6 +1349,8 @@ pub(crate) fn rail_row(
         rect.width() - 8.0 - 16.0 - 9.0 - count_width - 16.0,
     );
     shell::paint_line(ui, label, rect.left() + 8.0 + 16.0 + 9.0, y);
+    crate::a11y::option(&response, format!("{name}, {count}"), on);
+    crate::a11y::focus_ring(ui, &response);
     response
 }
 
@@ -1420,7 +1457,30 @@ pub(crate) fn model_card(
     if let Some(badge) = badge {
         badge.paint(ui, rect);
     }
+    let spoken = model_spoken(name, badge, price);
+    crate::a11y::option(&response, spoken, playing);
+    if fits {
+        crate::a11y::focus_ring(ui, &response);
+    }
     response
+}
+
+/// What a model is called: its name, whether it is playing, and whether it fits.
+fn model_spoken(name: &str, badge: Option<Badge>, price: Option<&Price>) -> String {
+    let mut parts = vec![name.to_owned()];
+    match badge {
+        Some(Badge::Playing) => parts.push("on the pedal".into()),
+        Some(Badge::WasHere) => parts.push("was here".into()),
+        Some(Badge::InTheBlock) => parts.push("in the block".into()),
+        None => {}
+    }
+    if let Some(price) = price {
+        parts.push(format!("{} DSP", price.share));
+        if !price.fits {
+            parts.push("does not fit".into());
+        }
+    }
+    parts.join(", ")
 }
 
 /// What a model's card says under the pointer.
@@ -1531,12 +1591,129 @@ fn model_row(
         );
         shell::paint_line(ui, controls, left, y);
     }
+    let spoken = model_spoken(&model.name, badge, price);
+    crate::a11y::option(&response, spoken, badge == Some(Badge::Playing));
+    if fits {
+        crate::a11y::focus_ring(ui, &response);
+    }
     response
+}
+
+/// Arrow keys in the browser: Down from the search field lands on the first
+/// model, Up and Down walk the rail, and the model grid walks by its columns.
+fn browser_keys(
+    ui: &Ui,
+    search_focused: bool,
+    rail_ids: &[egui::Id],
+    model_ids: &[egui::Id],
+    columns: usize,
+) {
+    if ui.ctx().any_popup_open() {
+        return;
+    }
+    let focused = ui.memory(|memory| memory.focused());
+    let on_rail = focused.is_some_and(|id| rail_ids.contains(&id));
+    let on_model = focused.is_some_and(|id| model_ids.contains(&id));
+    if !(search_focused || on_rail || on_model) {
+        return;
+    }
+    let (down, up, left, right) = ui.input_mut(|input| {
+        (
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
+        )
+    });
+    if search_focused && down {
+        if let Some(id) = model_ids
+            .first()
+            .copied()
+            .or_else(|| rail_ids.first().copied())
+        {
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
+        return;
+    }
+    let Some(focused) = focused else {
+        return;
+    };
+    if let Some(at) = rail_ids.iter().position(|id| *id == focused) {
+        let step = if down {
+            1
+        } else if up {
+            -1
+        } else {
+            0
+        };
+        if step != 0 {
+            let next = (at as i32 + step).clamp(0, rail_ids.len() as i32 - 1) as usize;
+            ui.memory_mut(|memory| memory.request_focus(rail_ids[next]));
+        } else if right {
+            if let Some(id) = model_ids.first() {
+                ui.memory_mut(|memory| memory.request_focus(*id));
+            }
+        }
+        return;
+    }
+    let Some(at) = model_ids.iter().position(|id| *id == focused) else {
+        return;
+    };
+    let columns = columns.max(1) as i32;
+    let step = if right {
+        1
+    } else if left {
+        -1
+    } else if down {
+        columns
+    } else if up {
+        -columns
+    } else {
+        0
+    };
+    if step == 0 {
+        return;
+    }
+    let next = at as i32 + step;
+    if next < 0 {
+        if let Some(id) = rail_ids.first() {
+            ui.memory_mut(|memory| memory.request_focus(*id));
+        }
+        return;
+    }
+    let next = (next as usize).min(model_ids.len() - 1);
+    ui.memory_mut(|memory| memory.request_focus(model_ids[next]));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn a_rail_row_and_a_model_card_are_named() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(220.0, 180.0))
+            .build_ui(|ui| {
+                if ui.ctx().cumulative_pass_nr() == 0 {
+                    crate::theme::install(ui.ctx(), crate::theme::Appearance::Dark);
+                    return;
+                }
+                rail_row(ui, RailRow::Icon(Icon::History), "Recent", 3, true);
+                model_card(
+                    ui,
+                    "Brit 2203",
+                    &Face::default(),
+                    egui::Color32::WHITE,
+                    156.0,
+                    Some(Badge::Playing),
+                    None,
+                );
+            });
+        harness.run_steps(2);
+        harness.get_by_label("Recent, 3");
+        harness.get_by_label("Brit 2203, on the pedal");
+    }
 
     #[test]
     fn a_card_shows_up_to_six_knobs_in_even_rows() {

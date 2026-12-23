@@ -416,9 +416,17 @@ pub(crate) fn device_card(ui: &mut Ui, card: &DeviceCard, chosen: bool) -> CardA
     );
     let chevron_rect = Rect::from_min_max(Pos2::new(rect.right() - 32.0, rect.top()), rect.max);
     let response = ui.interact(rect, ui.scope_id().with("device-card"), Sense::click());
+    crate::a11y::option(&response, format!("{}, {}", card.name, card.status), chosen);
+    crate::a11y::focus_ring(ui, &response);
     let chevron = ui
         .interact(chevron_rect, device_card_chevron(), Sense::click())
         .on_hover_text("The pedal's pages, and letting it go");
+    crate::a11y::name(
+        &chevron,
+        egui::Role::Button,
+        "The pedal's pages, and letting it go",
+    );
+    crate::a11y::focus_ring(ui, &chevron);
     let open = egui::Popup::is_id_open(ui.ctx(), device_card_menu());
     let response = response.on_hover_text("Show the pedal's own pages");
     ui.painter().rect(

@@ -159,6 +159,22 @@ pub(crate) enum Stop {
     Slot(usize),
 }
 
+/// The next attach point among `befores`, later or earlier than `current`.
+pub(crate) fn next_attach(befores: &mut [usize], current: usize, later: bool) -> Option<usize> {
+    befores.sort_unstable();
+    let mut unique = Vec::new();
+    for before in befores.iter().copied() {
+        if unique.last() != Some(&before) {
+            unique.push(before);
+        }
+    }
+    if later {
+        unique.into_iter().find(|before| *before > current)
+    } else {
+        unique.into_iter().rev().find(|before| *before < current)
+    }
+}
+
 /// The slots of one path, in signal order: input, head, split, each lane,
 /// join, tail, output.
 pub(crate) fn walk(path: &Path) -> Vec<Stop> {
@@ -1336,6 +1352,26 @@ impl App {
             return;
         };
         let Stop::Slot(slot) = self.chain_stops[at].0;
+        if let Some(index) = self.index_of(slot) {
+            let kind = self.chain[index].kind;
+            if matches!(kind, Kind::Split | Kind::Join) {
+                let later = ctx.input_mut(|input| {
+                    if input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight) {
+                        Some(true)
+                    } else if input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(later) = later {
+                    if matches!(self.connection, Connection::Online) && !self.display_only {
+                        self.move_junction(slot, kind == Kind::Split, later);
+                    }
+                    return;
+                }
+            }
+        }
         let step = ctx.input_mut(|input| {
             if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
                 1
@@ -1403,6 +1439,44 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The next legal gap for a focused fork or merge, later or earlier.
+    fn junction_step(&self, slot: usize, opening: bool, later: bool) -> Option<usize> {
+        let path = self.path_of(slot)?;
+        let (lowest, highest, current) = crate::attach_range(path, opening)?;
+        let mut befores: Vec<usize> = self
+            .gap_rects
+            .iter()
+            .map(|(before, _)| *before)
+            .filter(|before| (lowest..=highest).contains(before))
+            .collect();
+        next_attach(&mut befores, current, later)
+    }
+
+    /// Move a fork or merge to the next legal gap, and say so.
+    fn move_junction(&mut self, slot: usize, opening: bool, later: bool) {
+        let Some(before) = self.junction_step(slot, opening, later) else {
+            return;
+        };
+        self.edit(Cmd::MoveJunction {
+            junction: slot,
+            before,
+        });
+        let name = self
+            .index_of(slot)
+            .map(|index| self.slot_label(&self.chain[index]))
+            .unwrap_or_else(|| {
+                if opening {
+                    "Split".into()
+                } else {
+                    "Join".into()
+                }
+            });
+        self.announce = Some(format!(
+            "Moved {name} {}",
+            if later { "later" } else { "earlier" }
+        ));
     }
 
     /// The block at the same place on the lane above or below, if there is one.
@@ -1616,9 +1690,9 @@ impl App {
                 Sense::hover()
             };
             let what = if *opening {
-                "The signal forks here: drag to move it, click for how it divides"
+                "The signal forks here: drag or Shift+Left and Shift+Right to move it, click for how it divides"
             } else {
-                "The branches rejoin here: drag to move it, click for their levels"
+                "The branches rejoin here: drag or Shift+Left and Shift+Right to move it, click for their levels"
             };
             let response = ui
                 .interact(hit, ui.scope_id().with(("junction", *slot)), sense)
@@ -1662,6 +1736,37 @@ impl App {
             }
             if response.clicked() {
                 pick = Some(index);
+            }
+            if live {
+                let mut earlier = false;
+                let mut later = false;
+                let by_key = response.has_focus()
+                    && ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
+                    });
+                let can_earlier = self.junction_step(*slot, *opening, false).is_some();
+                let can_later = self.junction_step(*slot, *opening, true).is_some();
+                theme::context_menu_or_key(&response, by_key, 200.0, |ui| {
+                    theme::menu_header(ui, &label, None);
+                    if can_earlier {
+                        if theme::menu_item(ui, None, "Move earlier", Some("Shift+Left")).clicked()
+                        {
+                            earlier = true;
+                        }
+                    } else {
+                        theme::menu_disabled(ui, None, "Move earlier", Some("already first"));
+                    }
+                    if can_later {
+                        if theme::menu_item(ui, None, "Move later", Some("Shift+Right")).clicked() {
+                            later = true;
+                        }
+                    } else {
+                        theme::menu_disabled(ui, None, "Move later", Some("already last"));
+                    }
+                });
+                if earlier || later {
+                    self.move_junction(*slot, *opening, later);
+                }
             }
         }
         self.junction_drag(ui, path);
@@ -2469,5 +2574,14 @@ mod tests {
         let keys: Vec<usize> = placed.gaps.iter().map(|(before, ..)| *before).collect();
         assert!(keys.contains(&1) && keys.contains(&11), "{keys:?}");
         assert!(placed.width > g.endpoint * 2.0 + 2.0 * g.junction);
+    }
+
+    #[test]
+    fn a_junction_steps_to_the_next_legal_gap() {
+        let mut gaps = [5, 1, 4, 2, 4, 3];
+        assert_eq!(next_attach(&mut gaps, 4, true), Some(5));
+        assert_eq!(next_attach(&mut gaps, 4, false), Some(3));
+        assert_eq!(next_attach(&mut gaps, 1, false), None);
+        assert_eq!(next_attach(&mut gaps, 5, true), None);
     }
 }

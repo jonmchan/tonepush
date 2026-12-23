@@ -1404,9 +1404,17 @@ impl App {
                                     theme::text(),
                                     width,
                                 );
-                                let (place, _) = ui.allocate_exact_size(
+                                let (place, heading) = ui.allocate_exact_size(
                                     Vec2::new(width, size + 4.0),
                                     Sense::hover(),
+                                );
+                                crate::a11y::name(
+                                    &heading,
+                                    egui::Role::Label,
+                                    format!(
+                                        "{}, not playing: no pedal is connected",
+                                        glimpse.preview.name
+                                    ),
                                 );
                                 shell::paint_line(ui, title, place.left(), place.center().y);
                                 ui.horizontal(|ui| {

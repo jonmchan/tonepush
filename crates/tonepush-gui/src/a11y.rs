@@ -42,6 +42,11 @@ pub(crate) fn slider(response: &Response, label: impl Into<String>, value: f32, 
     });
 }
 
+/// An icon-only button, named from the words its hover already uses.
+pub(crate) fn icon_button(response: &Response, label: impl Into<String>) {
+    name(response, Role::Button, label);
+}
+
 /// A row or tile in a list, named, and whether it is the chosen one.
 pub(crate) fn option(response: &Response, label: impl Into<String>, selected: bool) {
     let label = label.into();

@@ -24,6 +24,7 @@
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
+use crate::a11y;
 use crate::shell;
 use crate::theme::{self, Icon};
 
@@ -638,6 +639,11 @@ fn draw_headers(ui: &mut Ui, grid: &Grid) -> Option<(usize, bool)> {
                     false,
                 );
             }
+            a11y::name(
+                &hit,
+                egui::Role::Button,
+                format!("Sort by {}", column.title),
+            );
             if let Some(choice) = column_context_menu(&hit, &grid.column_choices) {
                 changed = Some(choice);
             }
@@ -930,7 +936,69 @@ fn paint_stars(ui: &Ui, centre_y: f32, x: f32, rating: u8, pointer: Option<Pos2>
     under
 }
 
+/// The words a row is announced by: the cells a person reads, in order.
+fn cell_spoken(cell: &Cell) -> Option<String> {
+    match cell {
+        Cell::Text(text) | Cell::Dim(text) | Cell::Hot(text) | Cell::Group(text) => {
+            (!text.is_empty()).then(|| text.clone())
+        }
+        Cell::Seen { text, .. } | Cell::Value { text, .. } => {
+            (!text.is_empty()).then(|| text.clone())
+        }
+        Cell::Name { text, tag } => Some(match tag {
+            Some(tag) => format!("{text}, {tag}"),
+            None => text.clone(),
+        }),
+        Cell::Pair { text, aside } => Some(if aside.is_empty() {
+            text.clone()
+        } else {
+            format!("{text}, {aside}")
+        }),
+        Cell::Chain { key, .. } => (!key.is_empty()).then(|| key.clone()),
+        Cell::Stars { rating, .. } => Some(if *rating == 0 {
+            "not rated".into()
+        } else {
+            format!("{rating} of 5")
+        }),
+        Cell::Places(places) => {
+            let words: Vec<&str> = places
+                .iter()
+                .map(|(_, _, hover, _)| hover.as_str())
+                .filter(|hover| !hover.is_empty())
+                .collect();
+            (!words.is_empty()).then(|| words.join(", "))
+        }
+        Cell::Marker {
+            family,
+            model,
+            hover,
+            ..
+        } => {
+            if !hover.is_empty() {
+                Some(hover.clone())
+            } else if family.is_empty() && model.is_empty() {
+                None
+            } else {
+                Some(format!("{family} {model}").trim().to_owned())
+            }
+        }
+    }
+}
+
 impl Delegate<'_> {
+    /// What the row is called: the words in its cells.
+    fn row_spoken(&self, row: usize) -> String {
+        let Some(cells) = self.grid.rows.get(row) else {
+            return format!("Row {}", row + 1);
+        };
+        let words: Vec<String> = cells.iter().filter_map(cell_spoken).collect();
+        if words.is_empty() {
+            format!("Row {}", row + 1)
+        } else {
+            words.join(", ")
+        }
+    }
+
     /// Makes the cells of `row` if they were left empty.
     fn filled(&mut self, row: usize) {
         if let (Some(fill), Some(cells)) = (self.fill.as_mut(), self.grid.rows.get_mut(row)) {
@@ -955,6 +1023,12 @@ impl fastframe_ui::TableDelegate for Delegate<'_> {
     }
 
     fn row_response(&mut self, row: usize, response: &egui::Response) {
+        self.filled(row);
+        a11y::option(
+            response,
+            self.row_spoken(row),
+            self.is_selected(row) || self.is_current(row),
+        );
         if response.drag_started() {
             self.did.drag_started = Some(row);
         }
@@ -1010,8 +1084,10 @@ impl fastframe_ui::TableDelegate for Delegate<'_> {
         } else {
             "Sort by this column. Right-click to choose columns"
         };
-        ui.interact(rect, self.id.with(("header", column)), Sense::hover())
+        let hit = ui
+            .interact(rect, self.id.with(("header", column)), Sense::hover())
             .on_hover_text(hover);
+        a11y::name(&hit, egui::Role::Button, format!("Sort by {}", spec.title));
         true
     }
 
@@ -1139,6 +1215,9 @@ impl fastframe_ui::TableDelegate for Delegate<'_> {
                     } else {
                         hit.on_hover_text(hover.as_str())
                     };
+                    if !hover.is_empty() {
+                        a11y::name(&hit, egui::Role::Button, hover);
+                    }
                     // A click the place took is not a click on the row as
                     // well: pressing Push sends a tone, and does not also
                     // pick the row.
@@ -1329,6 +1408,15 @@ impl fastframe_ui::TableDelegate for Delegate<'_> {
                         .on_hover_text(
                             "Click a star to rate it; click its rating again to clear it",
                         );
+                    a11y::name(
+                        &hit,
+                        egui::Role::Button,
+                        if rating == 0 {
+                            "Rating, not rated".to_owned()
+                        } else {
+                            format!("Rating, {rating} of 5")
+                        },
+                    );
                     if let (Some(star), true) = (under, hit.clicked()) {
                         // The rating it has already, clicked again, is
                         // taken away: the way to say "not rated".

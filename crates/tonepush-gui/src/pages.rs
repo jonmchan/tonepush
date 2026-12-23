@@ -105,7 +105,14 @@ pub(crate) fn setting_row(ui: &mut Ui, name: &str, line: bool, control: impl FnO
 /// A section's caption with something quieter beside it, and room at the
 /// right for its actions (laid out right to left).
 pub(crate) fn section_head(ui: &mut Ui, caption: &str, aside: &str, actions: impl FnOnce(&mut Ui)) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+    let (rect, heading) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+    let spoken = if aside.is_empty() {
+        caption.to_owned()
+    } else {
+        format!("{caption}, {aside}")
+    };
+    crate::a11y::name(&heading, egui::Role::Label, spoken);
     let used = ui
         .scope_builder(
             egui::UiBuilder::new()
@@ -485,7 +492,7 @@ impl App {
                             }
                         }
                         _ => {
-                            if ui
+                            let rename_hit = ui
                                 .add(
                                     egui::Label::new(
                                         RichText::new(name)
@@ -494,9 +501,14 @@ impl App {
                                     )
                                     .sense(Sense::click()),
                                 )
-                                .on_hover_text("Click to rename")
-                                .clicked()
-                            {
+                                .on_hover_text("Click to rename");
+                            crate::a11y::name(
+                                &rename_hit,
+                                egui::Role::Button,
+                                format!("Rename {}, slot {}", name, slot + 1),
+                            );
+                            crate::a11y::focus_ring(ui, &rename_hit);
+                            if rename_hit.clicked() {
                                 rename_start = Some((*slot, name.clone()));
                             }
                         }

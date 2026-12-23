@@ -31,8 +31,9 @@ The common workflow is the same whichever supported pedal is connected:
   with its parallel banks.
 - **Editing.** Search and swap models, turn the same knobs, use Tap tempo, and
   undo, redo, or save from the same controls and keyboard shortcuts. The chain,
-  its knobs and the preset list are named for a screen reader, and the chain
-  can be walked and changed from the keyboard.
+  its knobs, the model browser, the library, the pedal pages and the connect
+  screen are named for a screen reader, and the chain, including a split and
+  a join, can be walked and changed from the keyboard.
 - **One library.** Keep native presets locally, freeze a whole pedal as an
   ordered setlist, and discover, audition, download, or publish compatible
   tones through TonePush Cloud.

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
+use crate::a11y;
 use crate::shell;
 use crate::theme::{self, Icon, Mood, Tier};
 use crate::{library, App, CloudAction, LibraryView};
@@ -291,7 +292,7 @@ fn choice_row(ui: &mut Ui, label: &str, value: &mut String, options: &[&str]) {
         };
         let galley = shell::galley(
             ui,
-            shown,
+            &shown,
             theme::regular(theme::SECONDARY),
             if value.is_empty() {
                 theme::faint()
@@ -316,6 +317,8 @@ fn choice_row(ui: &mut Ui, label: &str, value: &mut String, options: &[&str]) {
             12.0,
             theme::muted(),
         );
+        a11y::name(&response, egui::Role::Button, format!("{label}: {shown}"));
+        a11y::focus_ring(ui, &response);
         theme::menu(180.0).show(&response, |ui| {
             if theme::menu_item(ui, value.is_empty().then_some(Icon::Check), "Not set", None)
                 .clicked()
@@ -372,6 +375,31 @@ fn stars(ui: &mut Ui, rating: u8) -> Option<u8> {
             chosen = Some(if star == rating { 0 } else { star });
         }
     }
+    if response.has_focus() {
+        let step = ui.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+            {
+                1
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+            {
+                -1
+            } else {
+                0
+            }
+        });
+        if step != 0 {
+            chosen = Some((rating as i32 + step).clamp(0, 5) as u8);
+        }
+    }
+    let spoken = if rating == 0 {
+        "Rating, not rated".to_owned()
+    } else {
+        format!("Rating, {rating} of 5")
+    };
+    a11y::name(&response, egui::Role::Button, spoken);
+    a11y::focus_ring(ui, &response);
     chosen
 }
 
@@ -511,6 +539,13 @@ pub(crate) fn version_row(
 ) -> bool {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let spoken = match playing {
+        Some(true) => format!("{number}, {date}, loading"),
+        Some(false) => format!("{number}, {date}, playing"),
+        None => format!("{number}, {date}"),
+    };
+    a11y::option(&response, spoken, playing.is_some());
+    a11y::focus_ring(ui, &response);
     if playing.is_some() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), theme::accent_soft());
@@ -659,7 +694,10 @@ fn tag_chip(ui: &mut Ui, tag: &str) -> bool {
             theme::faint()
         },
     );
-    response.on_hover_text(format!("Take {tag} off")).clicked()
+    let response = response.on_hover_text(format!("Take {tag} off"));
+    a11y::name(&response, egui::Role::Button, format!("Take {tag} off"));
+    a11y::focus_ring(ui, &response);
+    response.clicked()
 }
 
 // ---------------------------------------------------------------------------
@@ -2119,14 +2157,21 @@ impl App {
                             },
                         );
                         shell::paint_line(ui, words, rect.left() + 14.0 + 24.0, rect.center().y);
-                        if response
-                            .on_hover_text(if live {
-                                "Read every preset on the pedal into your library, as a setlist"
-                            } else {
-                                "Connect a pedal to keep what is on it"
-                            })
-                            .clicked()
-                        {
+                        let hint = if live {
+                            "Read every preset on the pedal into your library, as a setlist"
+                        } else {
+                            "Connect a pedal to keep what is on it"
+                        };
+                        let response = response.on_hover_text(hint);
+                        a11y::name(
+                            &response,
+                            egui::Role::Button,
+                            "Keep the whole pedal as a setlist",
+                        );
+                        if live {
+                            a11y::focus_ring(ui, &response);
+                        }
+                        if response.clicked() {
                             capture = true;
                         }
                     });
@@ -2160,6 +2205,12 @@ impl App {
         let width = ui.available_width();
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(width, 84.0), Sense::click_and_drag());
+        let count = match setlist.filled() {
+            1 => "1 preset".to_owned(),
+            count => format!("{count} presets"),
+        };
+        a11y::option(&response, format!("{}, {count}", setlist.name), selected);
+        a11y::focus_ring(ui, &response);
         if selected {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(10), theme::hover());
@@ -2194,10 +2245,6 @@ impl App {
             inner.width() - marker_width,
         );
         shell::paint_line(ui, name, inner.left(), inner.top() + 9.0);
-        let count = match setlist.filled() {
-            1 => "1 preset".to_owned(),
-            count => format!("{count} presets"),
-        };
         let place: Vec<&str> = [setlist.venue.as_str(), setlist.date.as_str()]
             .into_iter()
             .filter(|part| !part.trim().is_empty())
@@ -2685,6 +2732,23 @@ impl App {
                         Sense::hover()
                     },
                 );
+                let letter = (b'A' + column as u8) as char;
+                let heard = entry.is_some_and(|entry| {
+                    self.hears(&crate::audition::Source::Setlist {
+                        hash: entry.hash.clone(),
+                        setlist: setlist.name.clone(),
+                        slot: *slot as i64,
+                    })
+                });
+                let spoken = match entry {
+                    Some(entry) if heard => format!("{letter}, {}, playing", entry.name),
+                    Some(entry) => format!("{letter}, {}", entry.name),
+                    None => format!("{letter}, empty"),
+                };
+                a11y::option(&response, spoken, heard);
+                if entry.is_some() {
+                    a11y::focus_ring(ui, &response);
+                }
                 let target = crate::dnd::Target::SetlistSlot {
                     setlist: setlist_index,
                     slot: *slot,
@@ -2697,14 +2761,6 @@ impl App {
                 }
                 let dropping_here = dragging && self.drops.hover == Some(target);
                 let hot = state.is_some_and(SlotState::differs);
-                // The slot playing on the pedal: amber, with a speaker.
-                let heard = entry.is_some_and(|entry| {
-                    self.hears(&crate::audition::Source::Setlist {
-                        hash: entry.hash.clone(),
-                        setlist: setlist.name.clone(),
-                        slot: *slot as i64,
-                    })
-                });
                 let fill = if heard || dropping_here {
                     theme::accent_soft()
                 } else if hot {
@@ -2741,7 +2797,6 @@ impl App {
                         egui::StrokeKind::Inside,
                     );
                 }
-                let letter = (b'A' + column as u8) as char;
                 let letter = shell::galley(
                     ui,
                     letter.to_string(),

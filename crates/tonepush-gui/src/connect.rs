@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
+use crate::a11y;
 use crate::shell;
 use crate::theme::{self, Icon, Tier};
 use crate::{App, Connection};
@@ -378,8 +379,9 @@ impl App {
                                         theme::text(),
                                         width,
                                     );
-                                    let (rect, _) =
+                                    let (rect, heading) =
                                         ui.allocate_exact_size(title.size(), Sense::hover());
+                                    a11y::name(&heading, egui::Role::Label, "Plug in your pedal");
                                     ui.painter().galley(rect.min, title, Color32::PLACEHOLDER);
                                     ui.add_space(8.0);
                                     ui.scope(|ui| {
@@ -428,21 +430,11 @@ impl App {
                             .on_hover_text("Look on USB for an HX pedal and a StompStation PRO")
                             .clicked();
                                             ui.add_space(10.0);
-                                            let line = shell::galley(
-                            ui,
-                            "TonePush keeps checking USB while this page is open.",
-                            theme::regular(12.5),
-                            theme::muted(),
-                        );
-                                            let (spot, _) =
-                                                ui.allocate_exact_size(line.size(), Sense::hover());
-                                            ui.painter().galley(
-                                                Pos2::new(
-                                                    spot.left(),
-                                                    spot.center().y - line.size().y / 2.0,
-                                                ),
-                                                line,
-                                                Color32::PLACEHOLDER,
+                                            theme::label(
+                                                ui,
+                                                "TonePush keeps checking USB while this page is open.",
+                                                theme::regular(12.5),
+                                                theme::muted(),
                                             );
                                         });
                                     }
@@ -666,7 +658,7 @@ fn family(ui: &mut Ui, width: f32, art: f32, which: Family, search: Search) {
         Family::Hx => ("Line 6 HX", "HX Stomp, HX Stomp XL, HX Effects, Helix"),
         Family::Pro => ("Sonulab StompStation PRO", "Firmware 1.5 and 2.x"),
     };
-    theme::card()
+    let card = theme::card()
         .inner_margin(egui::Margin {
             left: 18,
             right: 18,
@@ -716,11 +708,20 @@ fn family(ui: &mut Ui, width: f32, art: f32, which: Family, search: Search) {
                         ),
                     }
                     ui.add_space(7.0);
-                    let (text, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
-                    ui.painter().galley(text.min, galley, Color32::PLACEHOLDER);
+                    theme::label(ui, words, theme::regular(12.0), theme::text_soft());
                 });
             });
         });
+    let words = match search {
+        Search::Looking => "Looking on USB",
+        Search::NotFound => "Not found",
+        Search::Failed => "Found, could not connect",
+    };
+    a11y::name(
+        &card.response,
+        egui::Role::Label,
+        format!("{name}, {models}, {words}"),
+    );
 }
 
 /// A row under a hairline.
@@ -764,6 +765,8 @@ fn check(ui: &mut Ui, icon: Icon, ink: Color32, title: &str, body: &str) {
 fn link(ui: &mut Ui, text: &str, colour: Color32) -> bool {
     let galley = shell::galley(ui, text, theme::medium(12.5), colour);
     let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::click());
+    a11y::name(&response, egui::Role::Link, text);
+    a11y::focus_ring(ui, &response);
     let hovered = response.hovered();
     ui.painter().galley(rect.min, galley, Color32::PLACEHOLDER);
     if hovered {

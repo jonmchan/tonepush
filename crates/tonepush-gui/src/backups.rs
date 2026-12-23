@@ -613,6 +613,17 @@ impl App {
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::new(width, HISTORY_ROW), Sense::click());
                 let chosen = self.backup_chosen.as_ref() == Some(&copy.path);
+                let checked = if copy.complete {
+                    "Complete"
+                } else {
+                    "Incomplete"
+                };
+                crate::a11y::option(
+                    &response,
+                    format!("{time}, {title}, {}, {checked}", copy.holds()),
+                    chosen,
+                );
+                crate::a11y::focus_ring(ui, &response);
                 let painter = ui.painter();
                 if chosen {
                     painter.rect_filled(rect, CornerRadius::ZERO, theme::hover());
