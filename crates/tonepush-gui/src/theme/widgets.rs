@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, Galley, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
+use egui::{
+    Color32, CornerRadius, Galley, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, WidgetInfo,
+};
 use fastframe_ui::MenuUi;
 
 use super::paint;
@@ -378,6 +380,8 @@ pub struct Segmented {
     pub clicked: Option<usize>,
     pub secondary: Option<usize>,
     pub response: Option<Response>,
+    /// The chosen tab, which is the bar's Tab stop.
+    pub selected_id: Option<egui::Id>,
 }
 
 /// A row of segments on a sunken track, the chosen one raised: fastframe-ui's
@@ -392,6 +396,7 @@ pub fn segmented(
 ) -> Segmented {
     // Nothing chosen is an index past the end, which the bar draws unlit.
     let mut chosen = selected.unwrap_or(usize::MAX);
+    let salt = ui.scope_id().with(id);
     let tabs = segments.iter().map(|segment| {
         // A tab has no quieter prefix: the number leads the label.
         let label = match &segment.prefix {
@@ -407,17 +412,25 @@ pub fn segmented(
         }
         tab
     });
-    let mut bar = fastframe_ui::TabBar::new(ui.scope_id().with(id), &mut chosen)
+    let mut bar = fastframe_ui::TabBar::new(salt, &mut chosen)
         .style(&fastframe_ui::tab_bar_styles::Segmented)
         .tabs(tabs);
     if fill {
         bar = bar.fill();
     }
     let shown = bar.show(ui);
+    // TabBar hashes the salt again, then names each tab from that id.
+    let selected_id = selected
+        .filter(|index| *index < segments.len())
+        .map(|index| {
+            ui.make_persistent_id(egui::IdSalt::new(salt))
+                .with(("tab", index))
+        });
     Segmented {
         clicked: shown.changed.then_some(chosen),
         secondary: shown.secondary_clicked,
         response: Some(shown.response),
+        selected_id,
     }
 }
 // ---------------------------------------------------------------------------
@@ -973,6 +986,19 @@ pub fn dialog<R>(
     width: f32,
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
+    named_dialog(ctx, id, width, None, contents)
+}
+
+/// The same dialog, named for a screen reader. TonePush paints its own
+/// header, so the name is set on the surface rather than through
+/// fastframe's title, which would draw a second heading.
+pub fn named_dialog<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    title: Option<&str>,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
     let mut open = true;
     let mut contents = Some(contents);
     let mut inner = None;
@@ -987,6 +1013,12 @@ pub fn dialog<R>(
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             inner = contents.take().map(|contents| contents(ui));
         });
+    if let (Some(title), Some(response)) = (title, shown.response.as_ref()) {
+        let title = title.to_owned();
+        response.widget_info(|| {
+            WidgetInfo::labeled(egui::accesskit::Role::Dialog, true, title.clone())
+        });
+    }
     let close = shown.closed || !open;
     match (inner, contents) {
         (Some(inner), _) => (inner, close),
@@ -1634,7 +1666,7 @@ pub fn paint_footswitch(
 
 #[cfg(test)]
 mod tests {
-    use super::{knob_drag_delta, slider, split_button};
+    use super::{knob_drag_delta, segmented, slider, split_button, Segment};
     use egui_kittest::kittest::Queryable;
 
     #[test]
@@ -1680,6 +1712,34 @@ mod tests {
         harness.get_by_label("Other ways to keep").click();
         harness.run_steps(2);
         harness.get_by_label("In another slot");
+    }
+
+    #[test]
+    fn a_segmented_controls_chosen_tab_can_take_the_keyboard() {
+        struct Seen {
+            tab: Option<egui::Id>,
+        }
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(360.0, 80.0))
+            .build_ui_state(
+                |ui, seen: &mut Seen| {
+                    if ui.ctx().cumulative_pass_nr() == 0 {
+                        crate::theme::install(ui.ctx(), crate::theme::Appearance::Dark);
+                        return;
+                    }
+                    let segments = [
+                        Segment::new("Verse").prefix("1"),
+                        Segment::new("Chorus").prefix("2"),
+                    ];
+                    seen.tab = segmented(ui, "snapshots", &segments, Some(1), false).selected_id;
+                },
+                Seen { tab: None },
+            );
+        harness.run_steps(3);
+        let tab = harness.state().tab.expect("the chosen snapshot tab");
+        harness.ctx.memory_mut(|memory| memory.request_focus(tab));
+        harness.run_steps(2);
+        assert_eq!(harness.ctx.memory(|memory| memory.focused()), Some(tab));
     }
 
     #[test]

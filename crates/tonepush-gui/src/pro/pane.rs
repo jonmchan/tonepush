@@ -269,9 +269,13 @@ impl Panel {
             && (!persistent || (self.rollback.is_some() && self.read_only.is_none()))
     }
 
-    /// Turn a block on or off from the chain, as its own switch would.
-    /// Returns what to say, when the write went out.
-    pub(super) fn toggle_block(&mut self, group: &str) -> Option<String> {
+    /// Space on the selected PRO block turns it off, as its own switch would.
+    pub(crate) fn bypass_selected(&mut self) -> Option<String> {
+        let group = self.selected_group.clone();
+        self.toggle_block(&group)
+    }
+
+    pub(crate) fn toggle_block(&mut self, group: &str) -> Option<String> {
         if !self.face_enabled(false) {
             return None;
         }
@@ -458,7 +462,7 @@ impl Panel {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             let room = pane.width() - if large { side + 16.0 } else { 0.0 };
-                            ui.allocate_ui_with_layout(
+                            let column = ui.allocate_ui_with_layout(
                                 Vec2::new(room, 10.0),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
@@ -466,6 +470,7 @@ impl Panel {
                                     self.block_column(ui, snapshot, &group, tier, pane.height());
                                 },
                             );
+                            self.controls_rect = Some(column.response.rect);
                             if large {
                                 ui.add_space(16.0);
                                 ui.allocate_ui_with_layout(
@@ -490,6 +495,17 @@ impl Panel {
                     index,
                     target: ReadTarget::Library { replace },
                 });
+            }
+        }
+        if let Some(rect) = self.controls_rect {
+            if let Some(focused) = root.memory(|memory| memory.focused()) {
+                if root
+                    .ctx()
+                    .read_response(focused)
+                    .is_some_and(|response| rect.intersects(response.rect))
+                {
+                    self.controls_focused = true;
+                }
             }
         }
     }
@@ -801,8 +817,12 @@ impl Panel {
                         );
                     };
                     if let Some(switch) = &face.switch {
-                        if let Some(edit) = switch_cell(ui, switch, (knob, cell), colour) {
+                        let (edit, id) = switch_cell(ui, switch, (knob, cell), colour);
+                        if let Some(edit) = edit {
                             asked = Some(edit);
+                        }
+                        if self.block_focus.is_none() {
+                            self.block_focus = Some(id);
                         }
                         divider(ui);
                     }
@@ -887,6 +907,9 @@ impl Panel {
                 .on_hover_text(
                     "Drag to turn, Shift-drag for fine moves. Double-click for the default",
                 );
+                if self.block_focus.is_none() {
+                    self.block_focus = Some(hit.id);
+                }
                 let spoken = format_node_value(description, &Value::from(f64::from(number)));
                 crate::a11y::slider(&hit, node_label(path, description), number, &spoken);
                 crate::a11y::focus_ring(&child, &hit);
@@ -989,6 +1012,9 @@ impl Panel {
                 );
                 let mut lit = *on;
                 let hit = theme::toggle(&mut child, &mut lit, colour);
+                if self.block_focus.is_none() {
+                    self.block_focus = Some(hit.id);
+                }
                 crate::a11y::switch(&hit, node_label(path, description), lit);
                 crate::a11y::focus_ring(&child, &hit);
                 if hit.changed() {
@@ -1036,6 +1062,9 @@ impl Panel {
                     .min_width(width)
                     .show(&mut child)
                     .on_hover_text(format!("{}: choose", node_label(path, description)));
+                if self.block_focus.is_none() {
+                    self.block_focus = Some(button.id);
+                }
                 theme::menu(220.0).max_height(320.0).show(&button, |ui| {
                     for choice in choices {
                         let chosen = choice == current;
@@ -1357,7 +1386,7 @@ fn switch_cell(
     switch: &Switch,
     (knob, cell): (f32, f32),
     colour: Color32,
-) -> Option<Asked> {
+) -> (Option<Asked>, egui::Id) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(cell, knob + CELL_TEXT), Sense::hover());
     let face = Rect::from_center_size(
         Pos2::new(rect.center().x, rect.top() + knob / 2.0),
@@ -1399,7 +1428,7 @@ fn switch_cell(
         Pos2::new(rect.center().x, reading.bottom() + 7.5),
         cell - 4.0,
     );
-    response.clicked().then(|| Asked {
+    let asked = response.clicked().then(|| Asked {
         path: switch.path.clone(),
         description: switch.description.clone(),
         before: switch.current.clone(),
@@ -1408,7 +1437,8 @@ fn switch_cell(
         } else {
             switch.values.1.clone()
         },
-    })
+    });
+    (asked, response.id)
 }
 
 /// A model the block plays from one of the pedal's libraries, three knobs

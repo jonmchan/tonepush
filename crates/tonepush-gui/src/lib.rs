@@ -39,6 +39,7 @@ mod put;
 mod screenshots;
 mod session;
 mod shell;
+mod shortcuts;
 mod table;
 mod theme;
 pub mod update;
@@ -378,6 +379,15 @@ enum Clash {
     Cancel,
 }
 
+/// Where a keyboard shortcut sends the focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Jump {
+    Chain,
+    Snapshots,
+    Presets,
+    Block,
+}
+
 pub struct App {
     /// Wheel step and Linux touchpad glide, applied before anything scrolls.
     scrolling: fastframe_scroll::Scrolling,
@@ -410,6 +420,22 @@ pub struct App {
     /// The chain stops drawn this frame, in signal order, with the widget
     /// that holds each one.
     chain_stops: Vec<(board::Stop, egui::Id)>,
+    /// The chain stop to return to when the insert browser closes.
+    chain_return: Option<usize>,
+    /// The keyboard shortcuts window is open.
+    shortcuts_open: bool,
+    /// The next draw of that window should put the keyboard on the first shortcut.
+    shortcuts_land: bool,
+    /// Where a keyboard jump should land once this frame has drawn it.
+    pending_jump: Option<Jump>,
+    /// The snapshot switch's chosen tab, drawn this frame.
+    snapshot_focus: Option<egui::Id>,
+    /// The selected block's first control, drawn this frame.
+    block_focus: Option<egui::Id>,
+    /// The keyboard was on a block control last frame, so Space still bypasses.
+    block_controls_focused: bool,
+    /// The selected block's face, drawn this frame.
+    block_controls_rect: Option<egui::Rect>,
     /// A copied preset: its name, and the document verbatim. Held in the app
     /// rather than the system clipboard because it is binary, and because
     /// pasting it into a text field would only produce noise.
@@ -499,6 +525,8 @@ pub struct App {
     /// different preset loads, so following along from the pedal's own
     /// front panel keeps the list in view without fighting manual scrolling.
     reveal_preset: bool,
+    /// The preset list's Tab stop, and whether an arrow should keep it.
+    preset_tab: shell::PresetFocus,
 
     irs: Vec<(i64, String)>,
     setlists: Vec<String>,
@@ -1530,6 +1558,14 @@ impl App {
             copied_block: false,
             announce: None,
             chain_stops: Vec::new(),
+            chain_return: None,
+            shortcuts_open: false,
+            shortcuts_land: false,
+            pending_jump: None,
+            snapshot_focus: None,
+            block_focus: None,
+            block_controls_focused: false,
+            block_controls_rect: None,
             clipboard: None,
             pending_copy: CopyTarget::Clipboard,
             dirty: false,
@@ -1563,6 +1599,7 @@ impl App {
             pending_select: None,
             trial_kept: std::cell::Cell::new(false),
             reveal_preset: false,
+            preset_tab: shell::PresetFocus::default(),
             irs: Vec::new(),
             setlists: Vec::new(),
             setlist: 0,
@@ -1958,6 +1995,7 @@ impl App {
                     if let Some(slot) = self.pending_select.take() {
                         if let Some(index) = self.chain.iter().position(|b| b.position == slot) {
                             self.selected = index;
+                            self.pending_jump = Some(Jump::Chain);
                         }
                     }
                     // The assignments came with the document; what a switch is
@@ -2308,12 +2346,29 @@ impl App {
         // Every token this frame reads the theme egui resolved for it.
         theme::follow(&ctx);
         let tier = theme::Tier::now(&ctx);
+        self.snapshot_focus = None;
+        self.block_focus = None;
+        self.pro.block_focus = None;
+        let pane_focused = if self.pro_active() {
+            self.pro.controls_focused
+        } else {
+            self.block_controls_focused
+        };
+        self.block_controls_focused = false;
+        self.pro.controls_focused = false;
+        self.block_controls_rect = None;
+        self.pro.controls_rect = None;
 
         let pro_active = self.pro_active();
         // An audition's keys come first: its Enter, Esc and arrows are not
         // the pedal's. Then the keys beside the menus, on the list last
         // clicked.
         self.audition_keys(&ctx, tier);
+        // Before copy, save and the library keys: those treat Ctrl+C as
+        // matching Ctrl+Shift+C as well, so the jump has to take the chord
+        // first.
+        self.help_keys(&ctx);
+        self.jump_shortcuts(&ctx);
         self.menu_keys(&ctx, tier);
         if pro_active {
             // The shared library/cloud code keys discovery and publishing off
@@ -2328,19 +2383,30 @@ impl App {
                 .into_iter()
                 .filter_map(|slot| usize::try_from(slot).ok())
                 .collect();
-            self.pro.shortcuts(&ctx);
+            if !self.shortcuts_open {
+                self.pro.shortcuts(&ctx);
+            }
         } else {
             self.shortcuts(&ctx);
         }
-        self.frame_shortcuts(&ctx, tier);
+        if !self.shortcuts_open {
+            self.frame_shortcuts(&ctx, tier);
+        }
         if pro_active {
-            self.pro.chain_keys(&ctx);
+            if !self.shortcuts_open {
+                self.pro.chain_keys(&ctx);
+            }
+            if self.pro.open_controls {
+                self.pro.open_controls = false;
+                self.pending_jump = Some(Jump::Block);
+            }
             if let Some(text) = self.pro.announce.take() {
                 self.announce = Some(text);
             }
         } else {
             self.chain_keys(&ctx);
         }
+        self.bypass_keys(&ctx, pane_focused);
         self.observe_library_device();
         self.finish_extraction();
         // Both arrive from a thread and neither belongs to any one page: one
@@ -2435,10 +2501,16 @@ impl App {
         self.name_clash_window(&ctx);
         self.save_setlist_window(&ctx);
         self.crash_reports_window(&ctx);
+        self.shortcuts_window(&ctx);
         self.confirm_switch_window(&ctx);
         self.register_drop_zones(&ctx);
         self.settle_drop(&ctx);
         self.row_menu_window(&ctx);
+        self.edit_loop_keys(&ctx);
+        self.apply_jump(&ctx);
+        if let Some(text) = &self.announce {
+            a11y::announce(ui, text);
+        }
         // Over everything: the one step the app cannot work without.
         self.closing_window(&ctx);
         // The first frame is up: an update that relaunched into this version
@@ -2448,10 +2520,10 @@ impl App {
 
     /// The window's own keys: Ctrl+B puts the sidebar away and brings it
     /// back, the library's keys fold it and open its tabs, and Esc on the
-    /// pedal's own pages goes back to the preset. Skipped while a field has
-    /// the keyboard.
+    /// pedal's own pages goes back to the preset. A text field keeps these
+    /// keys for itself.
     fn frame_shortcuts(&mut self, ctx: &egui::Context, tier: theme::Tier) {
-        if ctx.memory(|m| m.focused().is_some()) {
+        if ctx.text_edit_focused() {
             return;
         }
         let toggle = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::B);
@@ -2465,6 +2537,314 @@ impl App {
         {
             self.go_to(shell::Page::Edit);
         }
+    }
+
+    /// Open or close the keyboard shortcuts window. A text field keeps ?.
+    fn help_keys(&mut self, ctx: &egui::Context) {
+        if ctx.text_edit_focused() {
+            return;
+        }
+        let asked = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Questionmark)
+                || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Slash)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::F1)
+        });
+        if asked {
+            self.shortcuts_open = !self.shortcuts_open;
+            if self.shortcuts_open {
+                self.shortcuts_land = true;
+                self.announce =
+                    Some("Keyboard shortcuts. Up and Down walk the list. Esc closes.".into());
+            } else {
+                self.shortcuts_land = false;
+            }
+        }
+    }
+
+    /// Space bypasses the selected block from the chain or from its controls.
+    fn bypass_keys(&mut self, ctx: &egui::Context, pane_focused: bool) {
+        if self.shortcuts_open
+            || self.browser.is_some()
+            || self.display_only
+            || self.asking()
+            || self.crash_question
+            || ctx.any_popup_open()
+            || ctx.text_edit_focused()
+            || self.page != shell::Page::Edit
+            || self.shows_connect()
+        {
+            return;
+        }
+        if self.pro_active() && self.pro.picking_open() {
+            return;
+        }
+        let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+            return;
+        };
+        let on_chain = if self.pro_active() {
+            self.pro.chain_has_focus(focused)
+        } else {
+            self.chain_stops.iter().any(|(_, id)| *id == focused)
+        };
+        if !on_chain && !pane_focused {
+            return;
+        }
+        if !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            return;
+        }
+        if self.pro_active() {
+            if let Some(said) = self.pro.bypass_selected() {
+                self.announce = Some(said);
+            }
+            return;
+        }
+        let Some(block) = self.chain.get(self.selected).cloned() else {
+            return;
+        };
+        if !self.is_effect(&block) || !matches!(self.connection, Connection::Online) {
+            return;
+        }
+        let enabled = !block.enabled;
+        let name = self.slot_label(&block);
+        self.edit(Cmd::SetEnabled {
+            block: block.position,
+            enabled,
+        });
+        self.announce = Some(format!("{name}, {}", if enabled { "on" } else { "off" }));
+    }
+
+    /// Remember that the keyboard is on a control in the block pane.
+    pub(crate) fn note_block_controls_focus(&mut self, ctx: &egui::Context, pane: egui::Rect) {
+        let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+            return;
+        };
+        let Some(response) = ctx.read_response(focused) else {
+            return;
+        };
+        if pane.intersects(response.rect) {
+            if self.pro_active() {
+                self.pro.controls_focused = true;
+            } else {
+                self.block_controls_focused = true;
+            }
+        }
+    }
+
+    /// Esc from the block controls returns to the chain.
+    fn edit_loop_keys(&mut self, ctx: &egui::Context) {
+        if self.browser.is_some()
+            || self.shortcuts_open
+            || self.crash_question
+            || ctx.any_popup_open()
+            || ctx.text_edit_focused()
+            || self.page != shell::Page::Edit
+        {
+            return;
+        }
+        if self.pro_active() && self.pro.picking_open() {
+            return;
+        }
+        let focused = ctx.memory(|memory| memory.focused());
+        let on_chain = focused.is_some_and(|id| {
+            if self.pro_active() {
+                self.pro.chain_has_focus(id)
+            } else {
+                self.chain_stops.iter().any(|(_, stop)| *stop == id)
+            }
+        });
+        if on_chain {
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.pending_jump = Some(Jump::Chain);
+        }
+    }
+
+    /// Jump to a part of the editor, and change snapshots, from anywhere
+    /// except a text field.
+    fn jump_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.any_popup_open() || ctx.text_edit_focused() || self.shortcuts_open {
+            return;
+        }
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        let chord = |key| KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), key);
+        let pressed = |key| ctx.input_mut(|input| input.consume_shortcut(&chord(key)));
+        if pressed(Key::C) {
+            self.go_to(shell::Page::Edit);
+            self.pending_jump = Some(Jump::Chain);
+        } else if pressed(Key::S) {
+            self.go_to(shell::Page::Edit);
+            self.pending_jump = Some(Jump::Snapshots);
+        } else if pressed(Key::P) {
+            self.sidebar_hidden = false;
+            self.pending_jump = Some(Jump::Presets);
+        } else if pressed(Key::K) {
+            self.go_to(shell::Page::Edit);
+            self.lens = pane::Lens::Block;
+            self.pending_jump = Some(Jump::Block);
+        }
+        if self.pro_active() || self.snapshots.is_empty() {
+            return;
+        }
+        let live = matches!(self.connection, Connection::Online);
+        if !live {
+            return;
+        }
+        let mut chosen = None;
+        if pressed(Key::OpenBracket) {
+            chosen = self.current_snapshot.checked_sub(1);
+        } else if pressed(Key::CloseBracket) {
+            let next = self.current_snapshot + 1;
+            chosen = (next < self.snapshots.len()).then_some(next);
+        } else {
+            for (index, key) in [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if pressed(key) && index < self.snapshots.len() {
+                    chosen = Some(index);
+                    break;
+                }
+            }
+        }
+        if let Some(index) = chosen {
+            self.select_snapshot(index);
+        }
+    }
+
+    /// Switch snapshot and say which one is now on.
+    fn select_snapshot(&mut self, index: usize) {
+        if index == self.current_snapshot || index >= self.snapshots.len() {
+            return;
+        }
+        self.current_snapshot = index;
+        self.send(Cmd::SelectSnapshot(index as i64));
+        let name = self.snapshots[index].clone();
+        self.announce = Some(format!("Snapshot {}, {name}", index + 1));
+    }
+
+    /// Put the keyboard on the place the last jump asked for.
+    fn apply_jump(&mut self, ctx: &egui::Context) {
+        let Some(jump) = self.pending_jump else {
+            return;
+        };
+        let target = match jump {
+            Jump::Chain => self.chain_jump_id(),
+            Jump::Snapshots => {
+                if self.pro_active() || self.snapshots.is_empty() {
+                    self.announce = Some("This pedal has no snapshots".into());
+                    self.pending_jump = None;
+                    return;
+                }
+                self.snapshot_focus
+            }
+            Jump::Presets => {
+                if self.pro_active() {
+                    self.pro.preset_focus.id
+                } else {
+                    self.preset_tab.id
+                }
+            }
+            Jump::Block => {
+                if self.pro_active() {
+                    self.pro.block_focus
+                } else {
+                    self.block_focus
+                }
+            }
+        };
+        let Some(id) = target else {
+            self.pending_jump = None;
+            self.announce = Some(
+                match jump {
+                    Jump::Chain => "The chain is not on screen",
+                    Jump::Snapshots => "The snapshots are not on screen",
+                    Jump::Presets => "The preset list is not on screen",
+                    Jump::Block => "Select a block to reach its controls",
+                }
+                .into(),
+            );
+            return;
+        };
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        self.pending_jump = None;
+        match jump {
+            Jump::Chain => {
+                if let Some(name) = self.chain_jump_name() {
+                    self.announce = Some(name);
+                }
+            }
+            Jump::Snapshots => {
+                if let Some(name) = self.snapshots.get(self.current_snapshot) {
+                    self.announce =
+                        Some(format!("Snapshots, {} {name}", self.current_snapshot + 1));
+                }
+            }
+            Jump::Presets => self.announce = Some("Presets".into()),
+            Jump::Block => {
+                let name = if self.pro_active() {
+                    self.pro.selected_group_name()
+                } else {
+                    self.chain
+                        .get(self.selected)
+                        .map(|block| self.slot_label(block))
+                        .unwrap_or_else(|| "Block".into())
+                };
+                self.announce = Some(name);
+            }
+        }
+    }
+
+    /// The chain stop a jump should land on: the selected block, or the
+    /// first stop when nothing is selected.
+    fn chain_jump_id(&mut self) -> Option<egui::Id> {
+        if self.pro_active() {
+            return self.pro.chain_jump().map(|(_, id)| id);
+        }
+        if let Some(slot) = self.chain_return.take() {
+            if let Some((_, id)) = self
+                .chain_stops
+                .iter()
+                .find(|(board::Stop::Slot(found), _)| *found == slot)
+            {
+                if let Some(index) = self.index_of(slot) {
+                    self.selected = index;
+                }
+                return Some(*id);
+            }
+        }
+        if let Some(block) = self.chain.get(self.selected) {
+            let slot = block.position as usize;
+            if let Some((_, id)) = self
+                .chain_stops
+                .iter()
+                .find(|(board::Stop::Slot(found), _)| *found == slot)
+            {
+                return Some(*id);
+            }
+        }
+        let board::Stop::Slot(slot) = self.chain_stops.first()?.0;
+        if let Some(index) = self.index_of(slot) {
+            self.selected = index;
+        }
+        self.chain_stops.first().map(|(_, id)| *id)
+    }
+
+    fn chain_jump_name(&self) -> Option<String> {
+        if self.pro_active() {
+            return Some(self.pro.selected_group_name());
+        }
+        let block = self.chain.get(self.selected)?;
+        Some(self.stop_name(block.position as usize))
     }
 
     /// Keep the window while the worker is talking to the pedal, and close
@@ -2651,10 +3031,17 @@ impl App {
         self.cloud_check = Some(cloud::published(hashes, self.waker.clone()));
     }
 
-    /// The editing keys every editor answers to. Skipped while something has
-    /// keyboard focus: Ctrl+Z inside a text field is the field's own undo.
+    /// The editing keys every editor answers to. A text field keeps Ctrl+Z
+    /// for itself. The preset list is the exception for arrows: once Tab has
+    /// landed on it, Up and Down still move the selection, and Tab leaves.
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.memory(|m| m.focused().is_some()) || ctx.any_popup_open() {
+        if ctx.any_popup_open() || self.shortcuts_open {
+            return;
+        }
+        if ctx.memory(|m| m.focused().is_some()) {
+            self.preset_list_keys(ctx);
+        }
+        if ctx.text_edit_focused() {
             return;
         }
         use egui::{Key, KeyboardShortcut, Modifiers};
@@ -2689,7 +3076,7 @@ impl App {
             || self.name_clash.is_some()
             || self.sending.is_some()
             || self.put_question.is_some();
-        if live && !preset_dialog_open {
+        if live && !preset_dialog_open && ctx.memory(|memory| memory.focused().is_none()) {
             let direction = ctx.input_mut(|input| {
                 if input.modifiers != Modifiers::NONE {
                     return 0;
@@ -2706,6 +3093,48 @@ impl App {
                 self.reveal_preset = true;
                 self.request_preset(index);
             }
+        }
+    }
+
+    /// Up and Down while the preset list has the keyboard.
+    fn preset_list_keys(&mut self, ctx: &egui::Context) {
+        let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+            return;
+        };
+        if self.preset_tab.id != Some(focused) {
+            return;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Tab)) {
+            self.preset_tab.keep = false;
+        }
+        let live = matches!(self.connection, Connection::Online);
+        let preset_dialog_open = self.confirm_switch.is_some()
+            || self.confirm_clear.is_some()
+            || self.confirm_push.is_some()
+            || self.confirm_delete.is_some()
+            || self.confirm_setlist_delete.is_some()
+            || self.name_clash.is_some()
+            || self.sending.is_some()
+            || self.put_question.is_some();
+        if !live || preset_dialog_open {
+            return;
+        }
+        let direction = ctx.input_mut(|input| {
+            if input.modifiers != egui::Modifiers::NONE {
+                return 0;
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                -1
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                1
+            } else {
+                0
+            }
+        });
+        if let Some(index) = self.adjacent_preset(direction) {
+            self.reveal_preset = true;
+            self.preset_tab.keep = true;
+            self.request_preset(index);
         }
     }
 
@@ -8123,6 +8552,7 @@ fn backups_clock(captured: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::kittest::Queryable;
     use std::sync::mpsc;
 
     /// A document's facts are read once, in whichever palette, and again
@@ -10093,6 +10523,450 @@ mod tests {
 
         assert_eq!(app.preset_index, 2);
         assert!(cmds.try_recv().is_err());
+    }
+
+    #[test]
+    fn arrows_move_the_preset_list_while_it_has_the_keyboard() {
+        let (mut app, _events, cmds) = app();
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+        app.connection = Connection::Online;
+        app.presets = vec!["One".into(), "Two".into(), "Three".into()];
+        app.preset_index = 1;
+        let list = egui::Id::unique("preset-tab-stop");
+        app.preset_tab.id = Some(list);
+
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_pass(input);
+        ctx.memory_mut(|memory| memory.request_focus(list));
+        app.shortcuts(&ctx);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+
+        assert_eq!(app.preset_index, 2);
+        assert!(app.preset_tab.keep);
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::SelectPreset(2))));
+    }
+
+    fn command_shift(key: egui::Key) -> egui::RawInput {
+        let modifiers = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::ModifiersChanged(modifiers));
+        input.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        input
+    }
+
+    #[test]
+    fn a_shortcut_jumps_to_the_chain_and_the_snapshots() {
+        let (mut app, _events, cmds) = app();
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+        app.connection = Connection::Online;
+        app.snapshots = vec!["Verse".into(), "Chorus".into(), "Solo".into()];
+        app.current_snapshot = 0;
+
+        let ctx = egui::Context::default();
+        ctx.begin_pass(command_shift(egui::Key::C));
+        app.jump_shortcuts(&ctx);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        assert_eq!(app.pending_jump, Some(Jump::Chain));
+
+        ctx.begin_pass(command_shift(egui::Key::S));
+        app.jump_shortcuts(&ctx);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        assert_eq!(app.pending_jump, Some(Jump::Snapshots));
+
+        ctx.begin_pass(command_shift(egui::Key::CloseBracket));
+        app.jump_shortcuts(&ctx);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        assert_eq!(app.current_snapshot, 1);
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::SelectSnapshot(1))));
+    }
+
+    #[test]
+    fn save_still_works_after_a_control_has_the_keyboard() {
+        let (mut app, _events, cmds) = app();
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+        app.connection = Connection::Online;
+        app.dirty = true;
+
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+        input.events.push(egui::Event::Key {
+            key: egui::Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+        ctx.begin_pass(input);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("a chain block")));
+        app.shortcuts(&ctx);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::SavePreset)));
+    }
+
+    fn press_command_shift(harness: &mut egui_kittest::Harness<'_, App>, key: egui::Key) {
+        harness.key_press_modifiers(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), key);
+        harness.run_steps(2);
+    }
+
+    #[test]
+    fn jump_shortcuts_put_the_keyboard_on_the_editor() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        evt_tx
+            .send(Evt::Connected {
+                device: "HX Stomp".into(),
+                presets: 3,
+            })
+            .unwrap();
+        evt_tx
+            .send(Evt::Presets(vec![
+                "One".into(),
+                "Two".into(),
+                "Three".into(),
+            ]))
+            .unwrap();
+        let fixture = include_bytes!("../../hx-proto/tests/fixtures/gen-04-full-rig.hxpreset");
+        let preset = hx_proto::Preset::parse(fixture).expect("the fixture preset");
+        evt_tx
+            .send(Evt::Loaded {
+                index: 1,
+                name: "Full Rig".into(),
+                firmware: "3.80".into(),
+                tempo: preset.tempo(),
+                snapshots: preset.snapshots(),
+                snapshot: Some(0),
+                snapshot_details: preset.snapshot_details(),
+                chain: session::chain_of(&preset),
+                layout: preset.layout(),
+                assignments: Vec::new(),
+                dirty: false,
+            })
+            .unwrap();
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 760.0))
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    if ui.ctx().cumulative_pass_nr() == 0 {
+                        theme::install(ui.ctx(), theme::Appearance::Dark);
+                    }
+                    app.drain_events();
+                    app.draw(ui);
+                },
+                App::new(&egui::Context::default(), cmd_tx, evt_rx),
+            );
+        harness.run_steps(4);
+        let _ = cmd_rx;
+
+        press_command_shift(&mut harness, egui::Key::C);
+        let chain = harness.state().chain_stops.clone();
+        assert!(
+            !chain.is_empty(),
+            "the loaded preset draws a chain the jump can land on"
+        );
+        let focused = harness.ctx.memory(|memory| memory.focused());
+        assert!(
+            chain.iter().any(|(_, id)| Some(*id) == focused),
+            "Cmd+Shift+C puts the keyboard on a chain stop"
+        );
+
+        press_command_shift(&mut harness, egui::Key::S);
+        assert_eq!(
+            harness.ctx.memory(|memory| memory.focused()),
+            harness.state().snapshot_focus,
+            "Cmd+Shift+S puts the keyboard on the snapshots"
+        );
+
+        press_command_shift(&mut harness, egui::Key::P);
+        assert_eq!(
+            harness.ctx.memory(|memory| memory.focused()),
+            harness.state().preset_tab.id,
+            "Cmd+Shift+P puts the keyboard on the preset list"
+        );
+
+        press_command_shift(&mut harness, egui::Key::K);
+        assert_eq!(
+            harness.ctx.memory(|memory| memory.focused()),
+            harness.state().block_focus,
+            "Cmd+Shift+K puts the keyboard on the selected block"
+        );
+        assert!(harness.state().block_focus.is_some());
+
+        press_command_shift(&mut harness, egui::Key::CloseBracket);
+        assert_eq!(harness.state().current_snapshot, 1);
+    }
+
+    fn loaded_hx() -> (egui_kittest::Harness<'static, App>, mpsc::Receiver<Cmd>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        evt_tx
+            .send(Evt::Connected {
+                device: "HX Stomp".into(),
+                presets: 3,
+            })
+            .unwrap();
+        evt_tx
+            .send(Evt::Presets(vec![
+                "One".into(),
+                "Two".into(),
+                "Three".into(),
+            ]))
+            .unwrap();
+        let fixture = include_bytes!("../../hx-proto/tests/fixtures/gen-04-full-rig.hxpreset");
+        let preset = hx_proto::Preset::parse(fixture).expect("the fixture preset");
+        evt_tx
+            .send(Evt::Loaded {
+                index: 1,
+                name: "Full Rig".into(),
+                firmware: "3.80".into(),
+                tempo: preset.tempo(),
+                snapshots: preset.snapshots(),
+                snapshot: Some(0),
+                snapshot_details: preset.snapshot_details(),
+                chain: session::chain_of(&preset),
+                layout: preset.layout(),
+                assignments: Vec::new(),
+                dirty: false,
+            })
+            .unwrap();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 760.0))
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    if ui.ctx().cumulative_pass_nr() == 0 {
+                        theme::install(ui.ctx(), theme::Appearance::Dark);
+                    }
+                    app.drain_events();
+                    app.draw(ui);
+                },
+                App::new(&egui::Context::default(), cmd_tx, evt_rx),
+            );
+        harness.run_steps(4);
+        (harness, cmd_rx)
+    }
+
+    #[test]
+    fn a_chain_stop_is_named_by_the_walk_not_the_pedal_slot() {
+        let (harness, _cmds) = loaded_hx();
+        let app = harness.state();
+        let effect = app
+            .chain
+            .iter()
+            .find(|block| app.is_effect(block))
+            .expect("the fixture holds an effect");
+        let spoken = app.stop_name(effect.position as usize);
+        assert!(
+            spoken.contains(" of "),
+            "the walk place is spoken: {spoken}"
+        );
+        assert!(
+            !spoken.starts_with(|c: char| c.is_ascii_digit()),
+            "the name leads, not the slot number: {spoken}"
+        );
+        assert!(
+            spoken.contains(&format!("slot {}", effect.position + 1)),
+            "the pedal slot stays as a later detail: {spoken}"
+        );
+    }
+
+    #[test]
+    fn question_mark_opens_the_keyboard_shortcuts() {
+        let (mut harness, _cmds) = loaded_hx();
+        harness.key_press(egui::Key::Questionmark);
+        harness.run_steps(2);
+        assert!(
+            harness.state().shortcuts_open,
+            "? opens the keyboard shortcuts window"
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(
+            !harness.state().shortcuts_open,
+            "Esc closes the keyboard shortcuts window"
+        );
+    }
+
+    #[test]
+    fn the_keyboard_shortcuts_window_is_named_for_a_screen_reader() {
+        let (mut harness, _cmds) = loaded_hx();
+        harness.key_press(egui::Key::Questionmark);
+        harness.run_steps(3);
+        harness.get_by_role_and_label(egui::accesskit::Role::Dialog, "Keyboard shortcuts");
+        harness.get_by_role_and_label(egui::accesskit::Role::ListBox, "Shortcut list");
+        harness.get_by_role_and_label(egui::accesskit::Role::Heading, "Anywhere");
+        harness.get_by_label("Save, Ctrl+S");
+        harness.get_by_label("Jump to the chain, Ctrl+Shift+C");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Close keyboard shortcuts");
+        assert!(
+            harness.query_by_label("Ctrl+S").is_none(),
+            "each shortcut is one spoken item, not a keys label beside an action label"
+        );
+        let first = harness.get_by_label("Show this list, ? or F1");
+        assert!(
+            first.is_focused(),
+            "opening the list puts the keyboard on the first shortcut"
+        );
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .get_by_label("Jump to the chain, Ctrl+Shift+C")
+                .is_focused(),
+            "Down walks to the next shortcut"
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(
+            !harness.state().shortcuts_open,
+            "Esc still closes the named shortcuts window"
+        );
+    }
+
+    #[test]
+    fn right_from_a_chain_stop_lands_on_the_next_stop() {
+        let (mut harness, _cmds) = loaded_hx();
+        press_command_shift(&mut harness, egui::Key::C);
+        harness.key_press(egui::Key::Home);
+        harness.run_steps(2);
+        let stops = harness.state().chain_stops.clone();
+        assert!(
+            stops.len() >= 3,
+            "the fixture chain has an input and at least two stops after it"
+        );
+        assert_eq!(
+            harness.ctx.memory(|memory| memory.focused()),
+            Some(stops[0].1),
+            "Home puts the keyboard on the input"
+        );
+        harness.key_press(egui::Key::ArrowRight);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.ctx.memory(|memory| memory.focused()),
+            Some(stops[1].1),
+            "Right from the input lands on the next stop, not the one after it"
+        );
+        harness.key_press(egui::Key::ArrowRight);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.ctx.memory(|memory| memory.focused()),
+            Some(stops[2].1),
+            "a second Right lands on the following stop"
+        );
+    }
+
+    #[test]
+    fn space_on_a_focused_chain_block_toggles_bypass() {
+        let (mut harness, cmds) = loaded_hx();
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+        press_command_shift(&mut harness, egui::Key::C);
+        harness.key_press(egui::Key::Home);
+        harness.run_steps(2);
+        harness.key_press(egui::Key::ArrowRight);
+        harness.run_steps(2);
+        let selected = harness.state().selected;
+        let block = harness
+            .state()
+            .chain
+            .get(selected)
+            .cloned()
+            .expect("Right from the input lands on a block");
+        assert!(
+            harness.state().is_effect(&block),
+            "the first block after the input is an effect"
+        );
+        let was_on = block.enabled;
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(2);
+        let toggled = cmds.try_iter().any(|cmd| {
+            matches!(
+                cmd,
+                Cmd::SetEnabled { block: position, enabled }
+                    if position == block.position && enabled != was_on
+            )
+        });
+        assert!(toggled, "Space on the focused chain block toggles bypass");
+
+        press_command_shift(&mut harness, egui::Key::K);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.ctx.memory(|memory| memory.focused()),
+            harness.state().block_focus,
+            "Cmd+Shift+K puts the keyboard on the block controls"
+        );
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(2);
+        let toggled_from_controls = cmds.try_iter().any(|cmd| {
+            matches!(
+                cmd,
+                Cmd::SetEnabled { block: position, .. } if position == block.position
+            )
+        });
+        assert!(
+            toggled_from_controls,
+            "Space still toggles bypass while the block controls have the keyboard"
+        );
+
+        harness.key_press(egui::Key::Tab);
+        harness.run_steps(2);
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(2);
+        let toggled_from_knob = cmds.try_iter().any(|cmd| {
+            matches!(
+                cmd,
+                Cmd::SetEnabled { block: position, .. } if position == block.position
+            )
+        });
+        assert!(
+            toggled_from_knob,
+            "Space still toggles bypass after Tab moves from the switch to a knob"
+        );
+    }
+
+    #[test]
+    fn insert_on_the_chain_opens_the_browser_on_that_gap() {
+        let (mut harness, _cmds) = loaded_hx();
+        press_command_shift(&mut harness, egui::Key::C);
+        harness.key_press(egui::Key::Insert);
+        harness.run_steps(2);
+        assert!(
+            harness.state().browser_insert_at().is_some(),
+            "Insert on a focused chain stop opens the browser to add a block"
+        );
+        let title = harness
+            .state()
+            .browser_insert_at()
+            .map(|at| harness.state().insert_words(at).0)
+            .unwrap_or_default();
+        assert!(
+            title.starts_with("Add "),
+            "the browser title names the destination: {title}"
+        );
     }
 
     #[test]

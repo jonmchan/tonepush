@@ -332,6 +332,16 @@ pub(crate) struct Panel {
     publish_reads: std::collections::BTreeSet<usize>,
     /// Shift F10 on the presets: the loaded preset's menu opens.
     pub(crate) menu_by_key: bool,
+    /// The preset list's Tab stop, and whether an arrow should keep it.
+    pub(crate) preset_focus: crate::shell::PresetFocus,
+    /// The selected block's first control, drawn this frame.
+    pub(crate) block_focus: Option<egui::Id>,
+    /// The keyboard was on a block control last frame, so Space still bypasses.
+    pub(crate) controls_focused: bool,
+    /// The selected block's face, drawn this frame.
+    pub(crate) controls_rect: Option<egui::Rect>,
+    /// Enter or Tab on the chain asked to open the block's controls.
+    pub(crate) open_controls: bool,
     captured_setlists: Vec<Vec<(String, Option<Vec<u8>>)>>,
     /// The sidebar asked to keep the whole pedal as a setlist.
     capture_asked: bool,
@@ -467,6 +477,11 @@ impl Panel {
             library_documents: Vec::new(),
             publish_reads: std::collections::BTreeSet::new(),
             menu_by_key: false,
+            preset_focus: crate::shell::PresetFocus::default(),
+            block_focus: None,
+            controls_focused: false,
+            controls_rect: None,
+            open_controls: false,
             captured_setlists: Vec::new(),
             capture_asked: false,
             audition_events: Vec::new(),
@@ -1204,7 +1219,13 @@ impl Panel {
     }
 
     pub(crate) fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.memory(|memory| memory.focused().is_some()) || ctx.any_popup_open() {
+        if ctx.any_popup_open() {
+            return;
+        }
+        if ctx.memory(|memory| memory.focused().is_some()) {
+            self.preset_list_keys(ctx);
+        }
+        if ctx.text_edit_focused() {
             return;
         }
         use egui::{Key, KeyboardShortcut, Modifiers};
@@ -1229,7 +1250,10 @@ impl Panel {
             let _ = self.tx.send(Cmd::SavePreset(self.save_name.trim().into()));
         }
 
-        if self.online && self.confirmation.is_none() {
+        if self.online
+            && self.confirmation.is_none()
+            && ctx.memory(|memory| memory.focused().is_none())
+        {
             let direction = ctx.input_mut(|input| {
                 if input.modifiers != Modifiers::NONE {
                     return 0;
@@ -1245,6 +1269,74 @@ impl Panel {
             if let Some(index) = adjacent_occupied_preset(self.snapshot.as_ref(), direction) {
                 self.select_preset(index);
             }
+        }
+    }
+
+    /// The chain stop a jump should land on, selecting the first stop when
+    /// the current choice is not on the chain.
+    pub(crate) fn chain_jump(&mut self) -> Option<(String, egui::Id)> {
+        if let Some(found) = self
+            .chain_stops
+            .iter()
+            .find(|(group, _)| *group == self.selected_group)
+            .cloned()
+        {
+            return Some(found);
+        }
+        let found = self.chain_stops.first()?.clone();
+        self.choose_chain_stop(found.0.clone());
+        Some(found)
+    }
+
+    /// The picker is open on a chain position.
+    pub(crate) fn picking_open(&self) -> bool {
+        self.picking.is_some()
+    }
+
+    /// What the selected chain stop is called.
+    pub(crate) fn selected_group_name(&self) -> String {
+        if self.selected_group.is_empty() {
+            "Block".into()
+        } else if let Some(position) = self
+            .selected_group
+            .strip_prefix("empty:")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            format!("Position {} is empty", position + 1)
+        } else {
+            board::tile_name(&self.selected_group)
+        }
+    }
+
+    /// Up and Down while the preset list has the keyboard.
+    fn preset_list_keys(&mut self, ctx: &egui::Context) {
+        let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+            return;
+        };
+        if self.preset_focus.id != Some(focused) {
+            return;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Tab)) {
+            self.preset_focus.keep = false;
+        }
+        if !self.online || self.confirmation.is_some() {
+            return;
+        }
+        let direction = ctx.input_mut(|input| {
+            if input.modifiers != egui::Modifiers::NONE {
+                return 0;
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                -1
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                1
+            } else {
+                0
+            }
+        });
+        if let Some(index) = adjacent_occupied_preset(self.snapshot.as_ref(), direction) {
+            self.preset_focus.keep = true;
+            self.select_preset(index);
         }
     }
 

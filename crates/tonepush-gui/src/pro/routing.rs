@@ -771,6 +771,9 @@ impl Panel {
                     if live {
                         self.remember_chain_stop(group, response.id);
                     }
+                    if live && response.has_focus() {
+                        asked = Some(Asked::Select(group.to_owned()));
+                    }
                     let selected = live && self.picking.is_none() && self.selected_group == group;
                     if selected {
                         notch = Some(centre.x);
@@ -813,6 +816,12 @@ impl Panel {
                             picked,
                         );
                         crate::a11y::focus_ring(ui, &response);
+                        if live {
+                            self.remember_chain_stop(format!("empty:{position}"), response.id);
+                        }
+                        if live && response.has_focus() {
+                            asked = Some(Asked::Select(format!("empty:{position}")));
+                        }
                         if live
                             && response
                                 .on_hover_text(slot_words(chain, position, stray))
@@ -881,20 +890,35 @@ impl Panel {
                     }
                     crate::a11y::option(
                         &response,
-                        tile_words(&name, &caption, on, position, pinned, editable)
-                            .replace('\n', ", "),
+                        tile_words(
+                            &name,
+                            &caption,
+                            on,
+                            position,
+                            chain.positions(),
+                            pinned,
+                            editable,
+                        )
+                        .replace('\n', ", "),
                         selected,
                     );
                     crate::a11y::focus_ring(ui, &response);
                     if live {
                         self.remember_chain_stop(&group, response.id);
                     }
-                    let response = response
-                        .on_hover_text(tile_words(&name, &caption, on, position, pinned, editable));
+                    let response = response.on_hover_text(tile_words(
+                        &name,
+                        &caption,
+                        on,
+                        position,
+                        chain.positions(),
+                        pinned,
+                        editable,
+                    ));
                     if editable && !pinned && response.drag_started() {
                         self.route_drag = Some(position);
                     }
-                    if response.clicked() {
+                    if response.clicked() || response.has_focus() {
                         asked = Some(Asked::Select(group.clone()));
                     }
                     if editable {
@@ -913,16 +937,15 @@ impl Panel {
                         let response = ui.interact(
                             toggle.zone,
                             ui.scope_id().with(("pro-route-link", toggle.position)),
-                            Sense::click(),
+                            Sense::CLICK,
                         );
+                        let words = link_words(chain, toggle.position, toggle.link);
+                        crate::a11y::name(&response, egui::Role::Button, words.clone());
                         if !response.hovered() {
                             continue;
                         }
                         paint_link_chip(ui, toggle.centre, toggle.link);
-                        if response
-                            .on_hover_text(link_words(chain, toggle.position, toggle.link))
-                            .clicked()
-                        {
+                        if response.on_hover_text(words).clicked() {
                             let flipped = match toggle.link {
                                 Link::Series => Link::Parallel,
                                 Link::Parallel => Link::Series,
@@ -1326,6 +1349,7 @@ fn tile_words(
     caption: &str,
     on: bool,
     position: usize,
+    total: usize,
     pinned: bool,
     editable: bool,
 ) -> String {
@@ -1342,11 +1366,12 @@ fn tile_words(
         )
     } else if editable {
         format!(
-            "Position {}. Drag it onto another position to swap them; right-click for more",
-            position + 1
+            "{} of {}. Drag it onto another position to swap them; right-click for more",
+            position + 1,
+            total
         )
     } else {
-        format!("Position {}", position + 1)
+        format!("{} of {}", position + 1, total)
     };
     format!("{what}\n{place}")
 }
@@ -1359,10 +1384,7 @@ fn slot_words(chain: &Chain, position: usize, stray: Option<&str>) -> String {
              plays there. Click to put a block in it",
             position + 1
         ),
-        None => format!(
-            "Position {} is empty. Click to put a block in it",
-            position + 1
-        ),
+        None => format!("Position {} is empty, Insert to add", position + 1),
     };
     if chain.router().bank(position).len() > 1 {
         words.push_str(if chain.dry_branches {

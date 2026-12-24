@@ -504,6 +504,10 @@ impl App {
                 .and_then(|slot| self.room_at(slot)),
             None => None,
         };
+        let insert_words = match self.browser.as_ref().map(|browser| &browser.target) {
+            Some(Target::Insert { at }) => Some(self.insert_words(*at)),
+            _ => None,
+        };
         let Some(browser) = self.browser.as_mut() else {
             return;
         };
@@ -658,12 +662,15 @@ impl App {
                     theme::category_icon(&category),
                 )
             }
-            Target::Insert { .. } => (
-                "Add a block".to_owned(),
-                "Click a model to put it in the marked gap".to_owned(),
-                theme::accent(),
-                None,
-            ),
+            Target::Insert { .. } => {
+                let (title, subtitle) = insert_words.clone().unwrap_or_else(|| {
+                    (
+                        "Add a block".into(),
+                        "Choose a model to put it there".into(),
+                    )
+                });
+                (title, subtitle, theme::accent(), None)
+            }
         };
         let mut head_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -1005,7 +1012,10 @@ impl App {
                             None => response,
                         };
                         model_ids.push(response.id);
-                        if response.clicked() {
+                        if response.clicked()
+                            || (response.has_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                        {
                             asked = Some(Asked::Pick(model.id.clone()));
                         }
                     }
@@ -1042,7 +1052,10 @@ impl App {
                             )
                             .on_hover_text(hover);
                             model_ids.push(response.id);
-                            if response.clicked() {
+                            if response.clicked()
+                                || (response.has_focus()
+                                    && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                            {
                                 asked = Some(Asked::Pick(model.id.clone()));
                             }
                         }
@@ -1213,7 +1226,16 @@ impl App {
                     }
                 }
             }
-            Some(Asked::Close) => self.close_browser(true),
+            Some(Asked::Close) => {
+                let returning = matches!(
+                    self.browser.as_ref().map(|browser| &browser.target),
+                    Some(Target::Insert { .. })
+                );
+                self.close_browser(true);
+                if returning {
+                    self.pending_jump = Some(crate::Jump::Chain);
+                }
+            }
             Some(Asked::Keep) => self.close_browser(true),
             Some(Asked::PutBack) => self.close_browser(false),
             None => {}
@@ -1270,7 +1292,9 @@ impl App {
             }
             Target::Insert { at } => {
                 self.browser = None;
+                self.chain_return = None;
                 self.pending_select = Some(at as i64);
+                self.pending_jump = Some(crate::Jump::Chain);
                 self.edit(Cmd::InsertBlock { at, model, paired });
                 true
             }

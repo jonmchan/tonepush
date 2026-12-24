@@ -70,8 +70,21 @@ pub(crate) fn announce(ui: &mut Ui, text: &str) {
 }
 
 /// A visible ring around the focused painted control.
+///
+/// Arrow keys stay with the control. egui would otherwise also move focus
+/// spatially, so one Right on the chain would skip the next stop.
 pub(crate) fn focus_ring(ui: &Ui, response: &Response) {
     if response.has_focus() {
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
         ui.painter().rect_stroke(
             response.rect.expand(2.0),
             8.0,

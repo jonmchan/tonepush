@@ -303,7 +303,7 @@ impl Panel {
                         notch = Some(centre.x);
                     }
                     board::paint_jack(ui, centre, input, selected, response.hovered(), None);
-                    if response.clicked() {
+                    if response.clicked() || response.has_focus() {
                         pick = Some(group.to_owned());
                     }
                 }
@@ -341,12 +341,17 @@ impl Panel {
                         (false, true) => format!("{}: {}", tile.name, tile.caption),
                         (false, false) => format!("{}: {}, off", tile.name, tile.caption),
                     };
-                    crate::a11y::option(&response, format!("{}, {hover}", index + 1), selected);
+                    crate::a11y::option(
+                        &response,
+                        linear_stop_name(index, tiles.len(), &tile.name, &tile.caption, tile.on),
+                        selected,
+                    );
                     crate::a11y::focus_ring(ui, &response);
                     if live {
                         self.remember_chain_stop(&tile.group, response.id);
                     }
-                    if response.on_hover_text(hover).clicked() {
+                    let focused = response.has_focus();
+                    if response.on_hover_text(hover).clicked() || focused {
                         pick = Some(tile.group.clone());
                     }
                 }
@@ -417,6 +422,34 @@ impl Panel {
             return;
         };
         let group = self.chain_stops[at].0.clone();
+        self.choose_chain_stop(group.clone());
+        if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+        }) {
+            self.open_controls = true;
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
+            self.focus_pro_stop(ctx, 0);
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
+            let last = self.chain_stops.len().saturating_sub(1);
+            self.focus_pro_stop(ctx, last);
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::W)) {
+            self.announce = Some(self.nearby_pro_summary(at));
+            return;
+        }
+        if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Insert)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::A)
+        }) {
+            self.add_on_pro_stop(&group);
+            return;
+        }
         let step = ctx.input_mut(|input| {
             if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
                 1
@@ -453,41 +486,117 @@ impl Panel {
                     ctx.memory_mut(|memory| memory.request_focus(id));
                 }
                 self.choose_chain_stop(next_group);
-            }
-            return;
-        }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
-            if let Some(said) = self.toggle_block(&group) {
-                self.announce = Some(said);
+            } else {
+                self.announce = Some(if lane_step < 0 {
+                    "No lane above this stop".into()
+                } else {
+                    "No lane below this stop".into()
+                });
             }
         }
     }
 
-    fn choose_chain_stop(&mut self, group: String) {
+    pub(crate) fn choose_chain_stop(&mut self, group: String) {
         if group != self.selected_group {
             self.typing = None;
+            self.search.clear();
+            self.picking = None;
         }
         self.selected_group = group;
-        self.search.clear();
-        self.picking = None;
     }
 
     fn lane_neighbour(&self, group: &str, direction: i32) -> Option<String> {
         let snapshot = self.snapshot.as_ref()?;
         let chain = routing::Chain::of(snapshot)?;
-        let position = chain.position_of(group)?;
+        let position = chain.position_of(group).or_else(|| empty_position(group))?;
         let bank = chain.router().bank(position);
         if bank.len() <= 1 {
             return None;
         }
-        let mut at = position as i32 + direction;
-        while at >= bank.start as i32 && at < bank.end as i32 {
-            if let Some(block) = chain.held(at as usize) {
-                return Some(block.group.clone());
-            }
-            at += direction;
+        let at = position as i32 + direction;
+        if at >= bank.start as i32 && at < bank.end as i32 {
+            let at = at as usize;
+            return Some(
+                chain
+                    .held(at)
+                    .map(|block| block.group.clone())
+                    .unwrap_or_else(|| empty_key(at)),
+            );
         }
         None
+    }
+
+    fn focus_pro_stop(&mut self, ctx: &egui::Context, at: usize) {
+        let Some((group, id)) = self.chain_stops.get(at).cloned() else {
+            return;
+        };
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        self.choose_chain_stop(group);
+    }
+
+    fn nearby_pro_summary(&self, at: usize) -> String {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return "No chain loaded".into();
+        };
+        let name = |group: &str| match routing::Chain::of(snapshot) {
+            Some(chain) => pro_stop_name(snapshot, &chain, group),
+            None if group == INPUT_GROUP => "Input".into(),
+            None if group == "output" => "Output".into(),
+            None => {
+                let tiles = chain_tiles(snapshot);
+                tiles
+                    .iter()
+                    .position(|tile| tile.group == group)
+                    .map(|index| {
+                        linear_stop_name(
+                            index,
+                            tiles.len(),
+                            &tiles[index].name,
+                            &tiles[index].caption,
+                            tiles[index].on,
+                        )
+                    })
+                    .unwrap_or_else(|| tile_name(group))
+            }
+        };
+        let mut parts = vec![name(&self.chain_stops[at].0)];
+        if at > 0 {
+            parts.push(format!("before it, {}", name(&self.chain_stops[at - 1].0)));
+        }
+        if at + 1 < self.chain_stops.len() {
+            parts.push(format!("after it, {}", name(&self.chain_stops[at + 1].0)));
+        }
+        parts.join(". ")
+    }
+
+    fn add_on_pro_stop(&mut self, group: &str) {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let Some(chain) = routing::Chain::of(snapshot) else {
+            self.announce = Some("This firmware's chain is fixed".into());
+            return;
+        };
+        let Some(position) = empty_position(group).or_else(|| chain.position_of(group)) else {
+            self.announce = Some("Choose an empty position, then Insert to add".into());
+            return;
+        };
+        if chain.held(position).is_some() && empty_position(group).is_none() {
+            self.announce = Some(
+                "This position holds a block. Move to an empty position, then Insert to add".into(),
+            );
+            return;
+        }
+        self.picking = Some(routing::Picking {
+            position,
+            replacing: None,
+            category: None,
+        });
+        self.announce = Some(format!("Add a block at position {}", position + 1));
+    }
+
+    pub(crate) fn chain_has_focus(&self, id: egui::Id) -> bool {
+        self.chain_stops.iter().any(|(_, stop)| *stop == id)
     }
 
     fn chain_summary(&self) -> String {
@@ -497,18 +606,25 @@ impl Panel {
         let mut parts = vec!["Input".to_owned()];
         match routing::Chain::of(snapshot) {
             Some(chain) => {
-                for group in chain.groups() {
+                for group in chain_walk(Some(&chain), snapshot)
+                    .into_iter()
+                    .skip(1)
+                    .take_while(|group| group != "output")
+                {
                     parts.push(pro_stop_name(snapshot, &chain, &group));
                 }
             }
             None => {
-                for (index, tile) in chain_tiles(snapshot).iter().enumerate() {
-                    let mut spoken = format!("{}, {}", index + 1, tile.name);
-                    if !tile.caption.is_empty() {
-                        spoken.push_str(&format!(", {}", tile.caption));
-                    }
-                    spoken.push_str(if tile.on { ", on" } else { ", off" });
-                    parts.push(spoken);
+                let tiles = chain_tiles(snapshot);
+                let total = tiles.len();
+                for (index, tile) in tiles.iter().enumerate() {
+                    parts.push(linear_stop_name(
+                        index,
+                        total,
+                        &tile.name,
+                        &tile.caption,
+                        tile.on,
+                    ));
                 }
             }
         }
@@ -519,8 +635,15 @@ impl Panel {
 
 /// Input, each block the signal meets, then output.
 fn chain_walk(chain: Option<&routing::Chain>, snapshot: &Snapshot) -> Vec<String> {
-    let groups = match chain {
-        Some(chain) => chain.groups(),
+    let groups: Vec<String> = match chain {
+        Some(chain) => (0..chain.positions())
+            .map(|position| {
+                chain
+                    .held(position)
+                    .map(|block| block.group.clone())
+                    .unwrap_or_else(|| empty_key(position))
+            })
+            .collect(),
         None => chain_tiles(snapshot)
             .into_iter()
             .map(|tile| tile.group)
@@ -536,19 +659,58 @@ fn chain_walk_groups(groups: &[String]) -> Vec<String> {
     keys
 }
 
+fn empty_key(position: usize) -> String {
+    format!("empty:{position}")
+}
+
+fn empty_position(group: &str) -> Option<usize> {
+    group.strip_prefix("empty:")?.parse().ok()
+}
+
+fn linear_stop_name(index: usize, total: usize, name: &str, caption: &str, on: bool) -> String {
+    let mut spoken = name.to_owned();
+    if !caption.is_empty() {
+        spoken.push_str(&format!(", {caption}"));
+    }
+    spoken.push_str(&format!(", {} of {total}", index + 1));
+    spoken.push_str(if on { ", on" } else { ", off" });
+    spoken
+}
+
 fn pro_stop_name(snapshot: &Snapshot, chain: &routing::Chain, group: &str) -> String {
+    if group == INPUT_GROUP {
+        return "Input".into();
+    }
+    if group == "output" {
+        return "Output".into();
+    }
+    if let Some(position) = empty_position(group) {
+        return format!(
+            "Position {} is empty, Insert to add, {} of {}",
+            position + 1,
+            position + 1,
+            chain.positions()
+        );
+    }
     let name = tile_name(group);
     let caption =
         block_model_name(snapshot, group).unwrap_or_else(|| tile_caption(group).to_owned());
     let on = block_enabled(snapshot, group);
-    let mut spoken = match chain.position_of(group) {
-        Some(position) => format!("{}, {name}", position + 1),
-        None => name,
-    };
+    let mut spoken = name;
     if !caption.is_empty() {
         spoken.push_str(&format!(", {caption}"));
     }
     spoken.push_str(if on { ", on" } else { ", off" });
+    if let Some(position) = chain.position_of(group) {
+        spoken.push_str(&format!(", {} of {}", position + 1, chain.positions()));
+        let bank = chain.router().bank(position);
+        if bank.len() > 1 {
+            spoken.push_str(&format!(
+                ", parallel bank, branch {}",
+                position - bank.start + 1
+            ));
+        }
+    }
     spoken
 }
 
@@ -647,6 +809,14 @@ mod tests {
         let walked = chain_walk(Some(&chain), &routed);
         assert_eq!(walked.first().map(String::as_str), Some(INPUT_GROUP));
         assert_eq!(walked.last().map(String::as_str), Some("output"));
-        assert_eq!(&walked[1..walked.len() - 1], chain.groups().as_slice());
+        let expected: Vec<String> = (0..chain.positions())
+            .map(|position| {
+                chain
+                    .held(position)
+                    .map(|block| block.group.clone())
+                    .unwrap_or_else(|| empty_key(position))
+            })
+            .collect();
+        assert_eq!(&walked[1..walked.len() - 1], expected.as_slice());
     }
 }

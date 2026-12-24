@@ -230,6 +230,8 @@ struct FaceAsked {
     bypass: Option<BypassAction>,
     /// A value being typed, or `Some(None)` when typing ended.
     draft: Option<Option<(i64, i64, String)>>,
+    /// The first control a keyboard jump to the block should land on.
+    focus: Option<egui::Id>,
 }
 
 /// How a face is fitted to its room.
@@ -505,6 +507,7 @@ impl App {
                 });
             });
         self.catalog = catalog;
+        self.block_focus = asked.focus;
 
         if let Some(update) = asked.draft {
             self.param_draft = update;
@@ -616,6 +619,7 @@ fn bypass_cell(
     });
     crate::a11y::switch(&pressed, "On/Off", view.enabled);
     crate::a11y::focus_ring(ui, &pressed);
+    asked.focus = Some(pressed.id);
     if pressed.clicked() {
         asked.bypass = Some(BypassAction::Toggle(!view.enabled));
     }
@@ -869,6 +873,9 @@ fn control_cell(
             });
         }
         None => {}
+    }
+    if asked.focus.is_none() {
+        asked.focus = parts.first().map(|part| part.id);
     }
 
     // The name, which opens the control's assignment menu.
@@ -1347,6 +1354,9 @@ impl App {
                     Lens::Snapshots => self.snapshot_lens(ui, tier),
                 }
             });
+        if let Some(rect) = self.block_controls_rect {
+            self.note_block_controls_focus(root.ctx(), rect);
+        }
     }
 
     /// Whether the floor shows: on a window that is not large, under the
@@ -1667,6 +1677,7 @@ impl App {
             return;
         };
         let pane = ui.max_rect();
+        self.block_controls_rect = Some(pane);
         let effect = self.is_effect(&block);
         // The controls card beside the face needs the room the library pane
         // takes, so it shows with the library folded.
@@ -3639,7 +3650,7 @@ impl App {
                         |ui| {
                             ui.set_width(left_width);
                             ui.spacing_mut().item_spacing.y = 16.0;
-                            theme::card().show(ui, |ui| {
+                            let face = theme::card().show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                                 self.block_head(ui, &block, false, false);
@@ -3664,6 +3675,7 @@ impl App {
                                 });
                                 ui.add_space(16.0);
                             });
+                            self.block_controls_rect = Some(face.response.rect);
                             self.footswitch_board(ui);
                             if effect {
                                 let title = format!("Controls on {}", self.slot_label(&block));

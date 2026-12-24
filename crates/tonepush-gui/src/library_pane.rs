@@ -559,7 +559,7 @@ impl App {
     /// keyboard.
     pub(crate) fn pane_shortcuts(&mut self, ctx: &egui::Context, tier: Tier) {
         use egui::{Key, KeyboardShortcut, Modifiers};
-        if ctx.memory(|m| m.focused().is_some()) {
+        if ctx.text_edit_focused() {
             return;
         }
         let pressed = |key: Key| {

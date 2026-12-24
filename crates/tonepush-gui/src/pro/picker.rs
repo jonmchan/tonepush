@@ -138,8 +138,8 @@ impl Panel {
                     ),
                 };
                 (
-                    "Add a block".to_owned(),
-                    format!("{place} · click a block to put it there"),
+                    format!("Add a block at position {}", position + 1),
+                    format!("{place}. Choose a block to put it there. Esc returns to the chain."),
                     theme::accent(),
                     None,
                 )

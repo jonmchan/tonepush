@@ -139,6 +139,55 @@ pub(crate) struct PresetRow {
     pub library: theme::Sync,
     /// The first slot of a bank after the first: a gap above it.
     pub bank_start: bool,
+    /// The list's one Tab stop: the loaded row, or the first row when
+    /// nothing in view is loaded. The other rows stay clickable and named.
+    pub tab_stop: bool,
+}
+
+/// Keyboard focus on the preset list. Tab lands on one row; arrows move
+/// that stop; Tab again leaves the list.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PresetFocus {
+    /// The tab-stop row drawn last frame.
+    pub id: Option<egui::Id>,
+    /// After an arrow, keep the keyboard on the newly loaded row.
+    pub keep: bool,
+}
+
+impl PresetFocus {
+    /// Remember the tab-stop row, and put the keyboard back on it after an
+    /// arrow moved the selection.
+    pub fn remember(&mut self, row: &PresetRow, response: &Response) {
+        if !row.tab_stop {
+            return;
+        }
+        let previous = self.id;
+        self.id = Some(response.id);
+        if !self.keep {
+            return;
+        }
+        let focused = response.ctx.memory(|memory| memory.focused());
+        let ours = focused.is_none() || focused == previous || focused == self.id;
+        if !ours || response.ctx.any_popup_open() {
+            self.keep = false;
+            return;
+        }
+        response.request_focus();
+        if response.has_focus() {
+            self.keep = false;
+        }
+    }
+}
+
+/// Mark the one row Tab should land on.
+pub(crate) fn mark_preset_tab_stops(rows: &mut [PresetRow]) {
+    let stop = rows
+        .iter()
+        .position(|row| row.selected)
+        .or_else(|| (!rows.is_empty()).then_some(0));
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.tab_stop = stop == Some(index);
+    }
 }
 
 /// How the preset rows are drawn this frame.
@@ -166,9 +215,31 @@ pub(crate) fn hx_slot_is_empty(name: &str) -> bool {
 /// are amber and the row under the pointer is the drop target.
 pub(crate) fn preset_row(ui: &mut Ui, row: &PresetRow, mode: RowMode) -> Response {
     let width = ui.available_width();
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::click_and_drag());
+    // Sending and dropping are short pointer jobs, so every row stays a Tab
+    // stop while they last. Ordinary browsing uses one stop for the list.
+    let sense = if row.tab_stop || matches!(mode, RowMode::Sending | RowMode::Dropping) {
+        Sense::click_and_drag()
+    } else {
+        Sense::CLICK | Sense::DRAG
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), sense);
+    if response.has_focus() {
+        response.scroll_to_me(Some(egui::Align::Center));
+    }
+    let mut spoken = format!("{} {}", row.slot, row.name);
+    if row.empty {
+        spoken = format!("{} empty", row.slot);
+    }
+    if row.edited {
+        spoken.push_str(", changes not saved");
+    }
+    if row.favourite {
+        spoken.push_str(", favourite");
+    }
     if !ui.is_rect_visible(rect) {
+        if row.tab_stop || row.selected {
+            crate::a11y::option(&response, spoken, row.selected);
+        }
         return response;
     }
     let sending = matches!(mode, RowMode::Sending | RowMode::Dropping);
@@ -295,16 +366,6 @@ pub(crate) fn preset_row(ui: &mut Ui, row: &PresetRow, mode: RowMode) -> Respons
     let left = rect.left() + 8.0 + 27.0 + 9.0;
     let name = elided(ui, name, font, ink, right - left);
     paint_line(ui, name, left, y);
-    let mut spoken = format!("{} {}", row.slot, row.name);
-    if row.empty {
-        spoken = format!("{} empty", row.slot);
-    }
-    if row.edited {
-        spoken.push_str(", changes not saved");
-    }
-    if row.favourite {
-        spoken.push_str(", favourite");
-    }
     crate::a11y::option(&response, spoken, row.selected);
     crate::a11y::focus_ring(ui, &response);
     response
@@ -341,27 +402,36 @@ pub(crate) fn preset_list(
         });
         return;
     }
-    let output = egui::ScrollArea::vertical()
-        .id_salt(id)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Frame::new()
-                .inner_margin(egui::Margin {
-                    left: 8,
-                    right: 8,
-                    top: 2,
-                    bottom: 8,
-                })
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    for preset in rows {
-                        if preset.bank_start {
-                            ui.add_space(BANK_GAP);
-                        }
-                        row(ui, preset);
-                    }
-                });
-        });
+    let output = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .accessibility_role(egui::accesskit::Role::ListBox)
+                .accessibility_label("Presets"),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(id)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin {
+                                left: 8,
+                                right: 8,
+                                top: 2,
+                                bottom: 8,
+                            })
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                for preset in rows {
+                                    if preset.bank_start {
+                                        ui.add_space(BANK_GAP);
+                                    }
+                                    row(ui, preset);
+                                }
+                            });
+                    })
+            },
+        )
+        .inner;
     // More below: fade the last rows into the sidebar, as the design does.
     let shown = output.inner_rect;
     let more = output.state.clamped_offset().y + shown.height() < output.content_size.y - 1.0;
@@ -1731,6 +1801,7 @@ impl App {
                     favourite: self.config.is_favorite(self.setlist, index as i64),
                     library: self.slot_sync(index as i64),
                     bank_start: index % per_bank == 0,
+                    tab_stop: false,
                 }
             })
             .collect();
@@ -1740,6 +1811,7 @@ impl App {
                 row.bank_start = false;
             }
         }
+        mark_preset_tab_stops(&mut rows);
         rows
     }
 
@@ -2111,6 +2183,7 @@ impl App {
                 }
             }
             let response = preset_row(ui, row, mode);
+            self.preset_tab.remember(row, &response);
             row_rects.insert(index, response.rect);
             if row.selected && reveal {
                 response.scroll_to_me(Some(egui::Align::Center));
@@ -2791,6 +2864,7 @@ impl App {
         if let Some(response) = asked.response {
             response.on_hover_text("Snapshots: click to switch, right-click to rename");
         }
+        self.snapshot_focus = asked.selected_id;
         if let Some(index) = asked.clicked {
             self.current_snapshot = index;
             self.send(Cmd::SelectSnapshot(index as i64));
@@ -3099,5 +3173,79 @@ mod tests {
         assert!(rows[1].selected && rows[1].edited);
         assert!(rows[2].empty);
         assert_eq!(rows[4].slot, "02A");
+        assert!(rows[1].tab_stop);
+        assert_eq!(rows.iter().filter(|row| row.tab_stop).count(), 1);
+    }
+
+    #[test]
+    fn tab_leaves_the_preset_list_for_the_next_control() {
+        use egui_kittest::kittest::Queryable;
+        struct Seen {
+            stop: Option<egui::Id>,
+            chain: Option<egui::Id>,
+        }
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(280.0, 420.0))
+            .build_ui_state(
+                |ui, seen: &mut Seen| {
+                    if ui.ctx().cumulative_pass_nr() == 0 {
+                        crate::theme::install(ui.ctx(), crate::theme::Appearance::Dark);
+                        return;
+                    }
+                    let mut rows: Vec<PresetRow> = (0..12)
+                        .map(|index| PresetRow {
+                            index,
+                            slot: format!("{:02}A", index + 1),
+                            name: format!("Tone {index}"),
+                            selected: index == 3,
+                            tab_stop: index == 3,
+                            ..PresetRow::default()
+                        })
+                        .collect();
+                    mark_preset_tab_stops(&mut rows);
+                    preset_list(ui, "test-presets", "", &rows, |ui, row| {
+                        let response = preset_row(ui, row, RowMode::Normal);
+                        if row.tab_stop {
+                            seen.stop = Some(response.id);
+                        }
+                    });
+                    let chain = ui.button("Chain");
+                    seen.chain = Some(chain.id);
+                },
+                Seen {
+                    stop: None,
+                    chain: None,
+                },
+            );
+        harness.run_steps(3);
+        let stop = harness
+            .state()
+            .stop
+            .expect("the loaded row is the Tab stop");
+        harness.ctx.memory_mut(|memory| memory.request_focus(stop));
+        harness.run_steps(2);
+        assert_eq!(harness.ctx.memory(|memory| memory.focused()), Some(stop));
+        harness.event(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.event(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        let chain = harness.state().chain.expect("the next control");
+        assert_eq!(
+            harness.ctx.memory(|memory| memory.focused()),
+            Some(chain),
+            "Tab from the preset list must leave the list"
+        );
+        harness.get_by_label("Chain");
     }
 }

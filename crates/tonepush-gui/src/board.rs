@@ -1240,26 +1240,42 @@ impl App {
         }
     }
 
-    /// What a stop on the chain is called: its number, name, category,
-    /// whether it is on, and what drives it.
+    /// What a stop on the chain is called: its name, then where it sits in
+    /// the walk, the lane, and the pedal slot last.
     pub(crate) fn stop_name(&self, slot: usize) -> String {
         let Some(index) = self.index_of(slot) else {
             return format!("Slot {slot}");
         };
         let block = &self.chain[index];
+        let place = self.stop_place(slot);
         match block.kind {
             Kind::Input | Kind::Output => {
-                let mut name = self.slot_label(block);
+                let mut parts = vec![self.slot_label(block)];
                 if let Some(routing) = self.routing_name(block) {
-                    name = format!("{name}, {routing}");
+                    parts.push(routing);
                 }
-                name
+                if !place.is_empty() {
+                    parts.push(place);
+                }
+                parts.join(", ")
             }
-            Kind::Split => format!("{}, the signal forks here", self.slot_label(block)),
-            Kind::Join => format!("{}, the branches rejoin here", self.slot_label(block)),
+            Kind::Split => {
+                let mut parts = vec![self.slot_label(block), "the signal forks here".into()];
+                if !place.is_empty() {
+                    parts.push(place);
+                }
+                parts.join(", ")
+            }
+            Kind::Join => {
+                let mut parts = vec![self.slot_label(block), "the branches rejoin here".into()];
+                if !place.is_empty() {
+                    parts.push(place);
+                }
+                parts.join(", ")
+            }
             _ => {
                 let facts = self.tile_facts(block);
-                let mut parts = vec![format!("{}", block.position + 1), facts.name];
+                let mut parts = vec![facts.name];
                 if !facts.caption.is_empty() {
                     parts.push(facts.caption);
                 }
@@ -1270,9 +1286,109 @@ impl App {
                 if facts.snapshot {
                     parts.push("snapshots".into());
                 }
+                if let Some((n, total)) = self.effect_place(slot) {
+                    parts.push(format!("{n} of {total}"));
+                }
+                if !place.is_empty() {
+                    parts.push(place);
+                }
+                parts.push(format!("slot {}", block.position + 1));
                 parts.join(", ")
             }
         }
+    }
+
+    /// The short name used when naming a gap: Input, the model, Split.
+    fn short_stop_name(&self, slot: usize) -> String {
+        self.index_of(slot)
+            .map(|index| self.slot_label(&self.chain[index]))
+            .unwrap_or_else(|| format!("slot {slot}"))
+    }
+
+    /// Path, lane, or main line, when the rig has more than one stretch.
+    fn stop_place(&self, slot: usize) -> String {
+        let mut parts = Vec::new();
+        if self.layout.paths.len() > 1 {
+            if let Some(n) = self
+                .layout
+                .paths
+                .iter()
+                .position(|path| walk(path).iter().any(|Stop::Slot(found)| *found == slot))
+            {
+                parts.push(format!("path {}", n + 1));
+            }
+        }
+        let Some(path) = self.path_of(slot) else {
+            return parts.join(", ");
+        };
+        if path.lanes.is_empty() {
+            return parts.join(", ");
+        }
+        for (lane, plan) in path.lanes.iter().enumerate() {
+            if plan.blocks.contains(&slot) {
+                parts.push(format!("lane {}", ["A", "B", "C", "D"][lane.min(3)]));
+                return parts.join(", ");
+            }
+        }
+        parts.push("main line".into());
+        parts.join(", ")
+    }
+
+    /// Walk place among the effects, 1-based: 2 of 7.
+    fn effect_place(&self, slot: usize) -> Option<(usize, usize)> {
+        let mut slots = Vec::new();
+        for path in &self.layout.paths {
+            for Stop::Slot(found) in walk(path) {
+                if self
+                    .index_of(found)
+                    .is_some_and(|index| self.is_effect(&self.chain[index]))
+                {
+                    slots.push(found);
+                }
+            }
+        }
+        let at = slots.iter().position(|found| *found == slot)?;
+        Some((at + 1, slots.len()))
+    }
+
+    /// The browser title for inserting at this gap.
+    pub(crate) fn insert_words(&self, at: usize) -> (String, String) {
+        let mut stops = Vec::new();
+        for path in &self.layout.paths {
+            for Stop::Slot(slot) in walk(path) {
+                stops.push(slot);
+            }
+        }
+        let title = match stops.iter().position(|slot| *slot == at) {
+            Some(0) => format!("Add before {}", self.short_stop_name(at)),
+            Some(index) => format!("Add after {}", self.short_stop_name(stops[index - 1])),
+            None => "Add a block".into(),
+        };
+        (
+            title,
+            "Choose a model to put it there. Esc returns to the chain.".into(),
+        )
+    }
+
+    /// The stretch around a focused stop, for the where-am-I key.
+    fn nearby_summary(&self, slot: usize) -> String {
+        let Some(at) = self
+            .chain_stops
+            .iter()
+            .position(|(Stop::Slot(found), _)| *found == slot)
+        else {
+            return self.stop_name(slot);
+        };
+        let mut parts = vec![self.stop_name(slot)];
+        if at > 0 {
+            let Stop::Slot(prev) = self.chain_stops[at - 1].0;
+            parts.push(format!("before it, {}", self.stop_name(prev)));
+        }
+        if at + 1 < self.chain_stops.len() {
+            let Stop::Slot(next) = self.chain_stops[at + 1].0;
+            parts.push(format!("after it, {}", self.stop_name(next)));
+        }
+        parts.join(". ")
     }
 
     /// The whole chain, spoken as the signal runs.
@@ -1333,7 +1449,7 @@ impl App {
 
     /// Keys while a chain stop has the keyboard.
     pub(crate) fn chain_keys(&mut self, ctx: &egui::Context) {
-        if ctx.any_popup_open() || self.display_only {
+        if ctx.any_popup_open() || self.display_only || self.shortcuts_open {
             return;
         }
         let hear = ctx.input_mut(|input| {
@@ -1352,6 +1468,47 @@ impl App {
             return;
         };
         let Stop::Slot(slot) = self.chain_stops[at].0;
+        if let Some(index) = self.index_of(slot) {
+            self.selected = index;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+            self.pending_jump = Some(crate::Jump::Block);
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            self.pending_jump = Some(crate::Jump::Block);
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
+            self.focus_chain_stop(ctx, 0);
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
+            let last = self.chain_stops.len().saturating_sub(1);
+            self.focus_chain_stop(ctx, last);
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::W)) {
+            self.announce = Some(self.nearby_summary(slot));
+            return;
+        }
+        let add_before = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::SHIFT, egui::Key::Insert)
+                || input.consume_key(egui::Modifiers::SHIFT, egui::Key::A)
+        });
+        let add_after = !add_before
+            && ctx.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Insert)
+                    || input.consume_key(egui::Modifiers::NONE, egui::Key::A)
+            });
+        if add_before || add_after {
+            self.add_from_stop(slot, add_after);
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::P)) {
+            self.add_parallel_from_stop();
+            return;
+        }
         if let Some(index) = self.index_of(slot) {
             let kind = self.chain[index].kind;
             if matches!(kind, Kind::Split | Kind::Join) {
@@ -1413,22 +1570,14 @@ impl App {
                 if let Some(index) = self.index_of(next_slot) {
                     self.selected = index;
                 }
+            } else {
+                self.announce = Some(if lane_step < 0 {
+                    "No lane above this stop".into()
+                } else {
+                    "No lane below this stop".into()
+                });
             }
             return;
-        }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
-            if let Some(index) = self.index_of(slot) {
-                let block = &self.chain[index];
-                if self.is_effect(block) && matches!(self.connection, Connection::Online) {
-                    let enabled = !block.enabled;
-                    let name = self.slot_label(block);
-                    self.edit(Cmd::SetEnabled {
-                        block: block.position,
-                        enabled,
-                    });
-                    self.announce = Some(format!("{name}, {}", if enabled { "on" } else { "off" }));
-                }
-            }
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
             if let Some(index) = self.index_of(slot) {
@@ -1439,6 +1588,68 @@ impl App {
                 }
             }
         }
+    }
+
+    fn focus_chain_stop(&mut self, ctx: &egui::Context, at: usize) {
+        let Some((Stop::Slot(slot), id)) = self.chain_stops.get(at).copied() else {
+            return;
+        };
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        if let Some(index) = self.index_of(slot) {
+            self.selected = index;
+        }
+    }
+
+    /// Open the browser to add before or after the focused stop.
+    fn add_from_stop(&mut self, slot: usize, after: bool) {
+        if !matches!(self.connection, Connection::Online) {
+            self.announce = Some("Connect a pedal to add a block".into());
+            return;
+        }
+        let kind = self.index_of(slot).map(|index| self.chain[index].kind);
+        if !after && matches!(kind, Some(Kind::Input)) {
+            self.announce = Some("Nothing can go before the input".into());
+            return;
+        }
+        if after && matches!(kind, Some(Kind::Output)) {
+            self.announce = Some("Nothing can go after the output".into());
+            return;
+        }
+        let at = if after {
+            self.add_after_slot(slot)
+        } else {
+            Some(slot)
+        };
+        let Some(at) = at else {
+            self.announce = Some(if after {
+                "Nothing can go after this stop".into()
+            } else {
+                "Nothing can go before this stop".into()
+            });
+            return;
+        };
+        self.chain_return = Some(slot);
+        self.open_browser_insert(at);
+        let (title, _) = self.insert_words(at);
+        self.announce = Some(title);
+    }
+
+    fn add_parallel_from_stop(&mut self) {
+        let Some(path) = self
+            .layout
+            .paths
+            .iter()
+            .find(|path| self.can_offer_branch(path))
+        else {
+            self.announce = Some("This path already has a parallel branch".into());
+            return;
+        };
+        let Some(at) = self.free_on_branch(path) else {
+            self.announce = Some("There is no free slot on a parallel branch".into());
+            return;
+        };
+        self.open_browser_insert(at);
+        self.announce = Some("Add a block on a parallel branch".into());
     }
 
     /// The next legal gap for a focused fork or merge, later or earlier.
@@ -1582,9 +1793,7 @@ impl App {
                 crate::browser::Target::Swap { original, .. } => {
                     format!("Trying models in {original}'s place")
                 }
-                crate::browser::Target::Insert { .. } => {
-                    "Choosing a block for the marked gap".to_owned()
-                }
+                crate::browser::Target::Insert { at } => self.insert_words(*at).0,
             }
         } else if let Some(lens) = self
             .lens_header()
@@ -1656,8 +1865,8 @@ impl App {
             if dragging {
                 continue;
             }
-            // Pointer only: adding from the keyboard is on the block menu,
-            // so Tab walks the chain rather than every gap in the wire.
+            // Pointer only: adding from the keyboard is Insert or A on the
+            // focused stop, so Tab walks the chain rather than every gap.
             let response = ui
                 .interact(
                     *rect,
@@ -1669,6 +1878,9 @@ impl App {
                 paint_plus(ui, *centre);
             }
             if response.clicked() {
+                if let Some(block) = self.chain.get(self.selected) {
+                    self.chain_return = Some(block.position as usize);
+                }
                 self.open_browser_insert(*before);
             }
         }
@@ -1701,6 +1913,9 @@ impl App {
             a11y::name(&response, egui::Role::Button, self.stop_name(*slot));
             a11y::focus_ring(ui, &response);
             self.remember_stop(*slot, response.id);
+            if response.has_focus() {
+                pick = Some(index);
+            }
             let selected = index == self.selected || held;
             let ring = if selected {
                 theme::text()
@@ -1734,7 +1949,7 @@ impl App {
             if live && response.drag_started() {
                 self.dragging_junction = Some((*slot, *opening));
             }
-            if response.clicked() {
+            if response.clicked() || response.has_focus() {
                 pick = Some(index);
             }
             if live {
@@ -1788,6 +2003,9 @@ impl App {
             a11y::option(&response, self.stop_name(*slot), index == self.selected);
             a11y::focus_ring(ui, &response);
             self.remember_stop(*slot, response.id);
+            if response.has_focus() {
+                pick = Some(index);
+            }
             let selected = index == self.selected;
             // The short name under the jack: Multi, not every input it
             // gathers, which the block's own head spells out.
@@ -1802,7 +2020,7 @@ impl App {
                 response.hovered(),
                 short.as_deref(),
             );
-            if response.clicked() {
+            if response.clicked() || response.has_focus() {
                 pick = Some(index);
             }
         }
@@ -1865,7 +2083,7 @@ impl App {
             if response.drag_started() {
                 self.dragging = Some(*slot);
             }
-            if response.clicked() {
+            if response.clicked() || response.has_focus() {
                 pick = Some(index);
             }
             // What a hand reaching for a block that is not the one being
@@ -1918,11 +2136,13 @@ impl App {
                         action = Some(TileAction::MoveLane);
                     }
                     theme::menu_separator(ui);
-                    if theme::menu_item(ui, None, "Add a block before", None).clicked() {
+                    if theme::menu_item(ui, None, "Add a block before", Some("Shift+Insert"))
+                        .clicked()
+                    {
                         action = Some(TileAction::AddBefore);
                     }
                     if add_after.is_some()
-                        && theme::menu_item(ui, None, "Add a block after", None).clicked()
+                        && theme::menu_item(ui, None, "Add a block after", Some("Insert")).clicked()
                     {
                         action = Some(TileAction::AddAfter);
                     }
@@ -1991,9 +2211,13 @@ impl App {
                             self.announce = Some(format!("Moved {} to the other lane", facts.name));
                         }
                     }
-                    Some(TileAction::AddBefore) => self.open_browser_insert(*slot),
+                    Some(TileAction::AddBefore) => {
+                        self.chain_return = Some(*slot);
+                        self.open_browser_insert(*slot);
+                    }
                     Some(TileAction::AddAfter) => {
                         if let Some(before) = add_after {
+                            self.chain_return = Some(*slot);
                             self.open_browser_insert(before);
                         }
                     }

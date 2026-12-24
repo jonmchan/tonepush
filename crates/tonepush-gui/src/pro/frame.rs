@@ -108,6 +108,7 @@ impl Panel {
                         theme::Sync::Unknown
                     },
                     bank_start: index % 3 == 0,
+                    tab_stop: false,
                 }
             })
             .collect();
@@ -116,6 +117,7 @@ impl Panel {
                 row.bank_start = false;
             }
         }
+        shell::mark_preset_tab_stops(&mut rows);
         rows
     }
 
@@ -236,6 +238,7 @@ impl Panel {
                 }
             }
             let response = shell::preset_row(ui, row, mode);
+            self.preset_focus.remember(row, &response);
             row_rects.insert(index, response.rect);
             if mode == RowMode::Sending {
                 if response.clicked() {

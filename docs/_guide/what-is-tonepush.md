@@ -32,8 +32,12 @@ The common workflow is the same whichever supported pedal is connected:
 - **Editing.** Search and swap models, turn the same knobs, use Tap tempo, and
   undo, redo, or save from the same controls and keyboard shortcuts. The chain,
   its knobs, the model browser, the library, the pedal pages and the connect
-  screen are named for a screen reader, and the chain, including a split and
-  a join, can be walked and changed from the keyboard.
+  screen are named for a screen reader. Tab lands on the loaded preset, and
+  the next Tab reaches the editor. Ctrl+Shift+C jumps to the chain, and
+  Ctrl+Shift+S jumps to the snapshots. Press ? for the keyboard shortcuts, named for a screen reader.
+  The chain, including a split and a join, can be walked and changed from
+  the keyboard. Stops are named by walk place and lane, so a split chain
+  stays in order.
 - **One library.** Keep native presets locally, freeze a whole pedal as an
   ordered setlist, and discover, audition, download, or publish compatible
   tones through TonePush Cloud.
