@@ -47,6 +47,12 @@ pub(crate) fn icon_button(response: &Response, label: impl Into<String>) {
     name(response, Role::Button, label);
 }
 
+/// True when the keyboard or a screen reader activated the control.
+/// A mouse click stays a click, so a chain tile can still be chosen that way.
+pub(crate) fn activated(response: &Response) -> bool {
+    response.clicked() && !response.clicked_by(egui::PointerButton::Primary)
+}
+
 /// A row or tile in a list, named, and whether it is the chosen one.
 pub(crate) fn option(response: &Response, label: impl Into<String>, selected: bool) {
     let label = label.into();

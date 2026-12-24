@@ -246,6 +246,7 @@ impl Panel {
         let large = tier == Tier::L;
         let sense = if live { Sense::click() } else { Sense::hover() };
         let mut pick = None;
+        let mut bypass = None;
         let mut notch = None;
         let output = egui::ScrollArea::horizontal()
             .id_salt("pro-board-scroll")
@@ -351,8 +352,12 @@ impl Panel {
                         self.remember_chain_stop(&tile.group, response.id);
                     }
                     let focused = response.has_focus();
+                    let activated = crate::a11y::activated(&response);
                     if response.on_hover_text(hover).clicked() || focused {
                         pick = Some(tile.group.clone());
+                    }
+                    if live && activated {
+                        bypass = Some(tile.group.clone());
                     }
                 }
             });
@@ -376,6 +381,11 @@ impl Panel {
             }
             self.selected_group = group;
             self.search.clear();
+        }
+        if let Some(group) = bypass {
+            if let Some(said) = self.toggle_block(&group) {
+                self.announce = Some(said);
+            }
         }
         let groups: Vec<String> = tiles.iter().map(|tile| tile.group.clone()).collect();
         self.order_chain_stops(&chain_walk_groups(&groups));
@@ -428,6 +438,12 @@ impl Panel {
                 || input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
         }) {
             self.open_controls = true;
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            if let Some(said) = self.toggle_block(&group) {
+                self.announce = Some(said);
+            }
             return;
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {

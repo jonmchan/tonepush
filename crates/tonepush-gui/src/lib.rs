@@ -2578,15 +2578,10 @@ impl App {
         if self.pro_active() && self.pro.picking_open() {
             return;
         }
-        let Some(focused) = ctx.memory(|memory| memory.focused()) else {
-            return;
-        };
-        let on_chain = if self.pro_active() {
-            self.pro.chain_has_focus(focused)
-        } else {
-            self.chain_stops.iter().any(|(_, id)| *id == focused)
-        };
-        if !on_chain && !pane_focused {
+        // Chain tiles take Space in chain_keys. A screen reader activates the
+        // tile instead, which toggles the same way. Pane controls still take
+        // Space here, because a focused knob would otherwise keep the key.
+        if !pane_focused {
             return;
         }
         if !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
@@ -2598,18 +2593,23 @@ impl App {
             }
             return;
         }
-        let Some(block) = self.chain.get(self.selected).cloned() else {
+        let Some(position) = self.chain.get(self.selected).map(|block| block.position) else {
             return;
         };
-        if !self.is_effect(&block) || !matches!(self.connection, Connection::Online) {
+        self.toggle_block_enabled(position);
+    }
+
+    /// Turn a block on or off in the editor and on the pedal.
+    pub(crate) fn toggle_block_enabled(&mut self, position: i64) {
+        let Some(block) = self.chain.iter().find(|block| block.position == position) else {
+            return;
+        };
+        if !self.is_effect(block) || !matches!(self.connection, Connection::Online) {
             return;
         }
         let enabled = !block.enabled;
-        let name = self.slot_label(&block);
-        self.edit(Cmd::SetEnabled {
-            block: block.position,
-            enabled,
-        });
+        let name = self.slot_label(block);
+        self.bypass_action(position, BypassAction::Toggle(enabled));
         self.announce = Some(format!("{name}, {}", if enabled { "on" } else { "off" }));
     }
 
@@ -10909,6 +10909,11 @@ mod tests {
             )
         });
         assert!(toggled, "Space on the focused chain block toggles bypass");
+        assert_eq!(
+            harness.state().chain[selected].enabled,
+            !was_on,
+            "Space updates the chain tile at once, the same way the On/Off switch does"
+        );
 
         press_command_shift(&mut harness, egui::Key::K);
         harness.run_steps(2);
@@ -10945,6 +10950,57 @@ mod tests {
         assert!(
             toggled_from_knob,
             "Space still toggles bypass after Tab moves from the switch to a knob"
+        );
+    }
+
+    #[test]
+    fn activating_a_focused_chain_block_toggles_bypass() {
+        let (mut harness, cmds) = loaded_hx();
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+        press_command_shift(&mut harness, egui::Key::C);
+        harness.key_press(egui::Key::Home);
+        harness.run_steps(2);
+        harness.key_press(egui::Key::ArrowRight);
+        harness.run_steps(2);
+        let selected = harness.state().selected;
+        let block = harness
+            .state()
+            .chain
+            .get(selected)
+            .cloned()
+            .expect("Right from the input lands on a block");
+        let spoken = harness.state().stop_name(block.position as usize);
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::ListBoxOption, &spoken)
+            .click();
+        harness.run_steps(2);
+        let wrote = cmds
+            .try_iter()
+            .any(|cmd| matches!(cmd, Cmd::SetEnabled { .. }));
+        assert!(
+            !wrote,
+            "a mouse click on the chain tile still only selects the block"
+        );
+
+        let was_on = block.enabled;
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::ListBoxOption, &spoken)
+            .click_accesskit();
+        harness.run_steps(2);
+        let toggled = cmds.try_iter().any(|cmd| {
+            matches!(
+                cmd,
+                Cmd::SetEnabled { block: position, enabled }
+                    if position == block.position && enabled != was_on
+            )
+        });
+        assert!(toggled, "activating the focused chain block toggles bypass");
+        assert_eq!(
+            harness.state().chain[selected].enabled,
+            !was_on,
+            "activating the tile updates the chain at once"
         );
     }
 

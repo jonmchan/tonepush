@@ -1479,6 +1479,13 @@ impl App {
             self.pending_jump = Some(crate::Jump::Block);
             return;
         }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            if let Some(index) = self.index_of(slot) {
+                let position = self.chain[index].position;
+                self.toggle_block_enabled(position);
+            }
+            return;
+        }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
             self.focus_chain_stop(ctx, 0);
             return;
@@ -2086,6 +2093,11 @@ impl App {
             if response.clicked() || response.has_focus() {
                 pick = Some(index);
             }
+            // VoiceOver Space activates the tile. That arrives as a click
+            // without a pointer press, and it should bypass the block.
+            if live && a11y::activated(&response) {
+                self.toggle_block_enabled(block.position);
+            }
             // What a hand reaching for a block that is not the one being
             // edited wants: the same actions the block's own header offers.
             if facts.effect {
@@ -2173,16 +2185,7 @@ impl App {
                         self.open_browser_swap();
                     }
                     Some(TileAction::Bypass) => {
-                        let enabled = !block.enabled;
-                        self.edit(Cmd::SetEnabled {
-                            block: block.position,
-                            enabled,
-                        });
-                        self.announce = Some(format!(
-                            "{}, {}",
-                            facts.name,
-                            if enabled { "on" } else { "off" }
-                        ));
+                        self.toggle_block_enabled(block.position);
                     }
                     Some(TileAction::MoveEarlier) => {
                         if let Some(before) = place.and_then(|at| lane.get(at.wrapping_sub(1))) {
